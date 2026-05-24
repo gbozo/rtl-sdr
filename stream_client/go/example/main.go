@@ -27,7 +27,7 @@ func main() {
 	}
 	defer client.Close()
 
-	err = client.Request(freq, 2400000, 200000, rtlstream.ModeIQ)
+	err = client.Request(freq, 2400000, 200000, rtlstream.ModeIQ, rtlstream.CodecNone)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to send request: %v\n", err)
 		os.Exit(1)

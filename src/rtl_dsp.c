@@ -20,6 +20,7 @@ struct dsp_stage {
 	int      decimation;
 	int      counter;
 	int      wp;
+	int      buf_size;
 };
 
 struct rtlsdr_dsp {
@@ -73,7 +74,7 @@ static inline int stage_run(struct dsp_stage *st,
 	st->delay_i[st->wp] = in_i;
 	st->delay_q[st->wp] = in_q;
 	st->wp++;
-	if (st->wp >= st->num_taps * 2) {
+	if (st->wp >= st->buf_size) {
 		memmove(st->delay_i, st->delay_i + st->num_taps,
 			st->num_taps * sizeof(double));
 		memmove(st->delay_q, st->delay_q + st->num_taps,
@@ -478,14 +479,17 @@ static int process_t10(struct rtlsdr_dsp *dsp,
 static int stage_init(struct dsp_stage *st, int decimation,
 		      int num_taps, double cutoff)
 {
+	int buf_size = num_taps * 64;
+
 	st->decimation = decimation;
 	st->num_taps   = num_taps;
+	st->buf_size   = buf_size;
 	st->counter    = 0;
 	st->wp         = num_taps;
 
 	st->coeffs  = (double *)calloc(num_taps, sizeof(double));
-	st->delay_i = (double *)calloc(num_taps * 2, sizeof(double));
-	st->delay_q = (double *)calloc(num_taps * 2, sizeof(double));
+	st->delay_i = (double *)calloc(buf_size, sizeof(double));
+	st->delay_q = (double *)calloc(buf_size, sizeof(double));
 	if (!st->coeffs || !st->delay_i || !st->delay_q)
 		return -1;
 
@@ -606,13 +610,14 @@ struct rtlsdr_dsp *rtlsdr_dsp_create(uint64_t input_rate,
 				num_taps = 1;
 				cutoff = 0.5;
 				st->coeffs = (double *)calloc(1, sizeof(double));
-				st->delay_i = (double *)calloc(2, sizeof(double));
-				st->delay_q = (double *)calloc(2, sizeof(double));
+				st->delay_i = (double *)calloc(64, sizeof(double));
+				st->delay_q = (double *)calloc(64, sizeof(double));
 				if (!st->coeffs || !st->delay_i || !st->delay_q)
 					goto fail;
 				st->coeffs[0] = 1.0;
 				st->num_taps = 1;
 				st->decimation = 1;
+				st->buf_size = 64;
 				st->counter = 0;
 				st->wp = 1;
 			} else {
@@ -685,8 +690,8 @@ void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp)
 
 	for (int i = 0; i < dsp->num_stages; i++) {
 		struct dsp_stage *st = &dsp->stages[i];
-		memset(st->delay_i, 0, st->num_taps * 2 * sizeof(double));
-		memset(st->delay_q, 0, st->num_taps * 2 * sizeof(double));
+		memset(st->delay_i, 0, st->buf_size * sizeof(double));
+		memset(st->delay_q, 0, st->buf_size * sizeof(double));
 		st->wp = st->num_taps;
 		st->counter = 0;
 	}

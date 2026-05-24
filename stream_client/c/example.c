@@ -33,7 +33,7 @@ int main(int argc, char **argv)
 
 	uint64_t freq = (uint64_t)atoll(argv[3]);
 
-	if (rtlsdr_stream_request(ctx, freq, 2400000ULL, 200000ULL, 0) < 0) {
+	if (rtlsdr_stream_request(ctx, freq, 2400000ULL, 200000ULL, 0, 0) < 0) {
 		fprintf(stderr, "Failed to send request\n");
 		rtlsdr_stream_close(ctx);
 		return 1;

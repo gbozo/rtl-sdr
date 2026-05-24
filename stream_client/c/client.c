@@ -111,17 +111,19 @@ void rtlsdr_stream_close(rtlsdr_stream_ctx *ctx)
 }
 
 int rtlsdr_stream_request(rtlsdr_stream_ctx *ctx,
-	uint64_t freq, uint64_t rate, uint64_t bandwidth, uint8_t mode)
+	uint64_t freq, uint64_t rate, uint64_t bandwidth,
+	uint8_t mode, uint8_t codec)
 {
-	unsigned char buf[29];
+	unsigned char buf[30];
 
 	put32(buf, RTLSTREAM_MAGIC_REQ);
 	put64(buf + 4,  freq);
 	put64(buf + 12, rate);
 	put64(buf + 20, bandwidth);
 	buf[28] = mode;
+	buf[29] = codec;
 
-	return send_all(ctx->fd, buf, 29) == 0 ? 0 : -1;
+	return send_all(ctx->fd, buf, 30) == 0 ? 0 : -1;
 }
 
 int rtlsdr_stream_read_iq(rtlsdr_stream_ctx *ctx,
@@ -154,22 +156,35 @@ int rtlsdr_stream_read_iq(rtlsdr_stream_ctx *ctx,
 int rtlsdr_stream_read_fft(rtlsdr_stream_ctx *ctx,
 	struct rtlsdr_stream_fft_hdr *hdr, float *power, int max_bins)
 {
-	unsigned char hbuf[32];
+	unsigned char hbuf[36];
 	int n;
 
-	if (recv_all(ctx->fd, hbuf, 32) < 0)
+	if (recv_all(ctx->fd, hbuf, 36) < 0)
 		return -1;
 
-	hdr->magic = get32(hbuf);
-	hdr->freq  = get64(hbuf + 4);
-	hdr->rate  = get64(hbuf + 12);
-	hdr->seq   = get64(hbuf + 20);
-	hdr->bins  = get32(hbuf + 28);
+	hdr->magic       = get32(hbuf);
+	hdr->freq        = get64(hbuf + 4);
+	hdr->rate        = get64(hbuf + 12);
+	hdr->seq         = get64(hbuf + 20);
+	hdr->bins        = get32(hbuf + 28);
+	hdr->payload_len = get32(hbuf + 32);
 
 	if (hdr->magic != RTLSTREAM_MAGIC_FFT)
 		return -1;
 
 	n = (int)(hdr->bins <= (uint32_t)max_bins ? hdr->bins : (uint32_t)max_bins) * (int)sizeof(float);
+	if ((int)hdr->payload_len != n) {
+		unsigned char *tmp = (unsigned char *)malloc(hdr->payload_len);
+		if (!tmp)
+			return -1;
+		if (recv_all(ctx->fd, tmp, hdr->payload_len) < 0) {
+			free(tmp);
+			return -1;
+		}
+		free(tmp);
+		memset(power, 0, (size_t)n);
+		return 0;
+	}
 	if (recv_all(ctx->fd, power, (size_t)n) < 0)
 		return -1;
 

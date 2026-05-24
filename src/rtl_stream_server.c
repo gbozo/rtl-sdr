@@ -15,6 +15,7 @@
 #include "rtl_stream_server.h"
 #include "rtl_stream_proto.h"
 #include "rtl_dsp.h"
+#include "rtl_codec.h"
 
 #define OUTPUT_BUF_SIZE (256 * 1024)
 
@@ -132,15 +133,34 @@ static void fft_client_handler(struct rtlsdr_client *cl)
 {
 	struct rtlsdr_server *srv = (struct rtlsdr_server *)cl->ctx;
 	unsigned char hdr_buf[RTLSTREAM_FFT_HDR_SIZE];
+	unsigned char evt_buf[16];
+	unsigned char *comp_buf;
 	int idx = (int)(cl - srv->clients);
 	uint32_t last_seq = (uint32_t)-1;
 	struct timespec ts;
-	static int debug_count = 0;
+	int comp_cap;
 
-	fprintf(stderr, "fft client %d: connected, bins=%d\n",
-		idx, srv->fft_bins);
+	comp_cap = RTLSTREAM_CODEC_MAX_COMPRESSED(srv->fft_bins);
+	comp_buf = (unsigned char *)malloc(comp_cap);
+	if (!comp_buf)
+		goto done;
+
+	fprintf(stderr, "fft client %d: connected, bins=%d, codec=%d\n",
+		idx, srv->fft_bins, cl->codec);
 
 	while (srv->running && cl->active) {
+		{
+			int n = recv(cl->fd, evt_buf,
+				     RTLSTREAM_EVT_CODEC_SIZE, MSG_DONTWAIT);
+			if (n == RTLSTREAM_EVT_CODEC_SIZE) {
+				uint8_t new_codec;
+				if (rtlsdr_stream_decode_evt_codec(
+					    evt_buf, &new_codec) == 0 &&
+				    new_codec <= RTLSTREAM_CODEC_DEFLATE_FIXED)
+					cl->codec = new_codec;
+			}
+		}
+
 		pthread_mutex_lock(&srv->fft_mutex);
 		if (srv->fft_seq == last_seq) {
 			struct timeval tp;
@@ -154,8 +174,12 @@ static void fft_client_handler(struct rtlsdr_client *cl)
 				break;
 			}
 		}
+
 		if (srv->fft_seq != last_seq) {
 			struct rtlsdr_stream_fft_hdr fft_hdr;
+			uint32_t payload_len;
+			const void *payload;
+
 			fft_hdr.magic = RTLSTREAM_MAGIC_FFT;
 			fft_hdr.freq  = srv->capture_freq;
 			fft_hdr.rate  = srv->capture_rate /
@@ -165,6 +189,41 @@ static void fft_client_handler(struct rtlsdr_client *cl)
 			fft_hdr.bins  = (uint32_t)srv->fft_bins;
 			last_seq = srv->fft_seq;
 
+			if (cl->codec == RTLSTREAM_CODEC_NONE) {
+				payload_len = srv->fft_bins * sizeof(float);
+				payload = srv->fft_power;
+			} else if (cl->codec == RTLSTREAM_CODEC_ADPCM) {
+				int16_t min_db, max_db;
+				int plen = rtlsdr_codec_adpcm_fft(
+					srv->fft_power, srv->fft_bins,
+					comp_buf, comp_cap,
+					&min_db, &max_db);
+				if (plen > 0) {
+					payload_len = (uint32_t)plen;
+					payload = comp_buf;
+				} else {
+					payload_len = srv->fft_bins *
+						      sizeof(float);
+					payload = srv->fft_power;
+				}
+			} else {
+				int16_t min_db, max_db;
+				int fixed = (cl->codec ==
+					     RTLSTREAM_CODEC_DEFLATE_FIXED);
+				int plen = rtlsdr_codec_deflate_fft(
+					srv->fft_power, srv->fft_bins,
+					comp_buf, comp_cap,
+					&min_db, &max_db, fixed);
+				if (plen > 0) {
+					payload_len = (uint32_t)plen;
+					payload = comp_buf;
+				} else {
+					payload_len = srv->fft_bins *
+						      sizeof(float);
+					payload = srv->fft_power;
+				}
+			}
+			fft_hdr.payload_len = payload_len;
 			rtlsdr_stream_encode_fft_hdr(hdr_buf, &fft_hdr);
 
 			if (send(cl->fd, hdr_buf,
@@ -173,30 +232,8 @@ static void fft_client_handler(struct rtlsdr_client *cl)
 				pthread_mutex_unlock(&srv->fft_mutex);
 				goto done;
 			}
-			/* Debug: print first few FFT power values */
-			if (debug_count < 3) {
-				int dbg_i;
-				fprintf(stderr, "FFT power[0..15]:");
-				for (dbg_i = 0; dbg_i < 16; dbg_i++)
-					fprintf(stderr, " %.2f", srv->fft_power[dbg_i]);
-				fprintf(stderr, "\n");
-				fprintf(stderr, "FFT power[256..263]:");
-				for (dbg_i = 256; dbg_i < 264; dbg_i++)
-					fprintf(stderr, " %.2f", srv->fft_power[dbg_i]);
-				fprintf(stderr, "\n");
-				fprintf(stderr, "FFT power[512..519]:");
-				for (dbg_i = 512; dbg_i < 520; dbg_i++)
-					fprintf(stderr, " %.2f", srv->fft_power[dbg_i]);
-				fprintf(stderr, "\n");
-				fprintf(stderr, "FFT power[1016..1023]:");
-				for (dbg_i = 1016; dbg_i < 1024; dbg_i++)
-					fprintf(stderr, " %.2f", srv->fft_power[dbg_i]);
-				fprintf(stderr, "\n");
-				debug_count++;
-			}
-			if (send(cl->fd, srv->fft_power,
-				 srv->fft_bins * sizeof(float),
-				 MSG_NOSIGNAL) < 0) {
+			if (send(cl->fd, payload,
+				 payload_len, MSG_NOSIGNAL) < 0) {
 				pthread_mutex_unlock(&srv->fft_mutex);
 				goto done;
 			}
@@ -207,6 +244,7 @@ static void fft_client_handler(struct rtlsdr_client *cl)
 	}
 
 done:
+	free(comp_buf);
 	fprintf(stderr, "fft client %d: disconnected\n", idx);
 }
 
@@ -230,6 +268,7 @@ static void *client_handler(void *arg)
 	cl->rate      = req.rate;
 	cl->bandwidth = req.bandwidth;
 	cl->mode      = req.mode;
+	cl->codec     = req.codec;
 
 	fprintf(stderr, "client %d: freq=%lu rate=%lu bw=%lu mode=%d\n",
 		idx, (unsigned long)req.freq, (unsigned long)req.rate,
@@ -525,8 +564,14 @@ static int accept_client(struct rtlsdr_server *srv, int listen_fd)
 	srv->client_count++;
 	pthread_mutex_unlock(&srv->client_lock);
 
-	pthread_create(&srv->clients[idx].thread, NULL,
-		       client_handler, &srv->clients[idx]);
+	{
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, 512 * 1024);
+		pthread_create(&srv->clients[idx].thread, &attr,
+			       client_handler, &srv->clients[idx]);
+		pthread_attr_destroy(&attr);
+	}
 	pthread_detach(srv->clients[idx].thread);
 	return 0;
 }
@@ -540,8 +585,14 @@ int rtlsdr_server_run(struct rtlsdr_server *srv)
 
 	if (srv->fft_plan) {
 		srv->fft_read_pos = rtlsdr_ring_write_pos(srv->ring);
-		pthread_create(&srv->fft_thread, NULL,
-			       fft_compute_thread, srv);
+	{
+			pthread_attr_t attr;
+			pthread_attr_init(&attr);
+			pthread_attr_setstacksize(&attr, 512 * 1024);
+			pthread_create(&srv->fft_thread, &attr,
+				       fft_compute_thread, srv);
+			pthread_attr_destroy(&attr);
+	}
 		pthread_detach(srv->fft_thread);
 	}
 

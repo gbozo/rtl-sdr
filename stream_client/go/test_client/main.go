@@ -50,7 +50,7 @@ func doIQ() error {
 	}
 	defer c.Close()
 
-	if err := c.Request(freq, rate, bw, rtlstream.ModeIQ); err != nil {
+	if err := c.Request(freq, rate, bw, rtlstream.ModeIQ, rtlstream.CodecNone); err != nil {
 		return fmt.Errorf("IQ request: %w", err)
 	}
 	fmt.Printf("IQ: connected, tuned to %.1f MHz\n", float64(freq)/1e6)
@@ -85,7 +85,7 @@ func doFFT() error {
 	}
 	defer c.Close()
 
-	if err := c.Request(0, 0, 0, rtlstream.ModeFFT); err != nil {
+	if err := c.Request(0, 0, 0, rtlstream.ModeFFT, rtlstream.CodecNone); err != nil {
 		return fmt.Errorf("FFT request: %w", err)
 	}
 	fmt.Printf("FFT: connected, waiting for frames...\n")

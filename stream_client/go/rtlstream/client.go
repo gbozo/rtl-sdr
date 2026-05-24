@@ -16,6 +16,11 @@ const (
 
 	ModeIQ  = 0
 	ModeFFT = 1
+
+	CodecNone       = 0
+	CodecADPCM      = 1
+	CodecDeflate    = 2
+	CodecDeflateFix = 3
 )
 
 type IQHdr struct {
@@ -27,11 +32,12 @@ type IQHdr struct {
 }
 
 type FFTHdr struct {
-	Magic uint32
-	Freq  uint64
-	Rate  uint64
-	Seq   uint64
-	Bins  uint32
+	Magic      uint32
+	Freq       uint64
+	Rate       uint64
+	Seq        uint64
+	Bins       uint32
+	PayloadLen uint32
 }
 
 type Client struct {
@@ -53,13 +59,14 @@ func (c *Client) Close() {
 	}
 }
 
-func (c *Client) Request(freq, rate, bandwidth uint64, mode uint8) error {
-	buf := make([]byte, 29)
+func (c *Client) Request(freq, rate, bandwidth uint64, mode, codec uint8) error {
+	buf := make([]byte, 30)
 	binary.BigEndian.PutUint32(buf[0:4], MagicReq)
 	binary.BigEndian.PutUint64(buf[4:12], freq)
 	binary.BigEndian.PutUint64(buf[12:20], rate)
 	binary.BigEndian.PutUint64(buf[20:28], bandwidth)
 	buf[28] = mode
+	buf[29] = codec
 	_, err := c.conn.Write(buf)
 	return err
 }
@@ -100,17 +107,18 @@ func (c *Client) ReadIQ(samples []int16) (*IQHdr, int, error) {
 }
 
 func (c *Client) ReadFFT(power []float32) (*FFTHdr, []float32, error) {
-	hbuf := make([]byte, 32)
+	hbuf := make([]byte, 36)
 	if _, err := recvFull(c.conn, hbuf); err != nil {
 		return nil, nil, err
 	}
 
 	hdr := &FFTHdr{
-		Magic: binary.BigEndian.Uint32(hbuf[0:4]),
-		Freq:  binary.BigEndian.Uint64(hbuf[4:12]),
-		Rate:  binary.BigEndian.Uint64(hbuf[12:20]),
-		Seq:   binary.BigEndian.Uint64(hbuf[20:28]),
-		Bins:  binary.BigEndian.Uint32(hbuf[28:32]),
+		Magic:      binary.BigEndian.Uint32(hbuf[0:4]),
+		Freq:       binary.BigEndian.Uint64(hbuf[4:12]),
+		Rate:       binary.BigEndian.Uint64(hbuf[12:20]),
+		Seq:        binary.BigEndian.Uint64(hbuf[20:28]),
+		Bins:       binary.BigEndian.Uint32(hbuf[28:32]),
+		PayloadLen: binary.BigEndian.Uint32(hbuf[32:36]),
 	}
 
 	if hdr.Magic != MagicFFT {
@@ -124,22 +132,14 @@ func (c *Client) ReadFFT(power []float32) (*FFTHdr, []float32, error) {
 		power = power[:nb]
 	}
 	nbytes := nb * 4
-	fbuf := make([]byte, nbytes)
+	fbuf := make([]byte, hdr.PayloadLen)
 	if _, err := recvFull(c.conn, fbuf); err != nil {
 		return nil, nil, err
 	}
-	// Debug: print first few bytes and interpreted values
-	if nb >= 4 {
-		fmt.Fprintf(os.Stderr, "FFT raw bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-			fbuf[0], fbuf[1], fbuf[2], fbuf[3], fbuf[4], fbuf[5], fbuf[6], fbuf[7])
-		uintVal0 := binary.LittleEndian.Uint32(fbuf[0:4])
-		uintVal1 := binary.LittleEndian.Uint32(fbuf[4:8])
-		fmt.Fprintf(os.Stderr, "FFT uint32 values: 0x%08x 0x%08x\n", uintVal0, uintVal1)
-		fmt.Fprintf(os.Stderr, "FFT float32 values: %f %f\n", 
-			math.Float32frombits(uintVal0), math.Float32frombits(uintVal1))
-	}
-	for i := 0; i < nb; i++ {
-		power[i] = math.Float32frombits(binary.LittleEndian.Uint32(fbuf[i*4:]))
+	if int(hdr.PayloadLen) == nbytes {
+		for i := 0; i < nb; i++ {
+			power[i] = math.Float32frombits(binary.LittleEndian.Uint32(fbuf[i*4:]))
+		}
 	}
 
 	return hdr, power, nil

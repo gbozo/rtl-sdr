@@ -8,6 +8,11 @@ const MAGIC_EVT = 0x52545345;
 const MODE_IQ  = 0;
 const MODE_FFT = 1;
 
+const CODEC_NONE       = 0;
+const CODEC_ADPCM      = 1;
+const CODEC_DEFLATE    = 2;
+const CODEC_DEFLATE_FIXED = 3;
+
 class RtlsdrStreamClient {
   constructor() {
     this.socket = null;
@@ -31,13 +36,14 @@ class RtlsdrStreamClient {
     }
   }
 
-  async request(freq, rate, bandwidth, mode) {
-    const buf = Buffer.alloc(29);
+  async request(freq, rate, bandwidth, mode, codec = 0) {
+    const buf = Buffer.alloc(30);
     buf.writeUInt32BE(MAGIC_REQ, 0);
     buf.writeBigUInt64BE(BigInt(freq), 4);
     buf.writeBigUInt64BE(BigInt(rate), 12);
     buf.writeBigUInt64BE(BigInt(bandwidth), 20);
     buf[28] = mode;
+    buf[29] = codec;
     await this._send(buf);
   }
 
@@ -66,13 +72,14 @@ class RtlsdrStreamClient {
   }
 
   async readFFT() {
-    const hbuf = await this._recv(32);
+    const hbuf = await this._recv(36);
     const hdr = {
       magic: hbuf.readUInt32BE(0),
       freq:  Number(hbuf.readBigUInt64BE(4)),
       rate:  Number(hbuf.readBigUInt64BE(12)),
       seq:   Number(hbuf.readBigUInt64BE(20)),
       bins:  hbuf.readUInt32BE(28),
+      payload_len: hbuf.readUInt32BE(32),
     };
 
     if (hdr.magic !== MAGIC_FFT) {
@@ -80,10 +87,12 @@ class RtlsdrStreamClient {
     }
 
     const n = hdr.bins;
-    const fbuf = await this._recv(n * 4);
+    const fbuf = await this._recv(hdr.payload_len);
     const power = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      power[i] = fbuf.readFloatLE(i * 4);
+    if (hdr.payload_len === n * 4) {
+      for (let i = 0; i < n; i++) {
+        power[i] = fbuf.readFloatLE(i * 4);
+      }
     }
 
     return { hdr, power };
@@ -126,4 +135,6 @@ class RtlsdrStreamClient {
 }
 
 module.exports = { RtlsdrStreamClient, MAGIC_REQ, MAGIC_IQ, MAGIC_FFT,
-                   MAGIC_EVT, MODE_IQ, MODE_FFT };
+                   MAGIC_EVT, MODE_IQ, MODE_FFT,
+                   CODEC_NONE, CODEC_ADPCM, CODEC_DEFLATE,
+                   CODEC_DEFLATE_FIXED };

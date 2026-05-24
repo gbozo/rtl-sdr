@@ -97,6 +97,8 @@ add_executable(rtl_biast rtl_biast.c)
 add_executable(rtl_list rtl_list.c)
 option(ENABLE_VKFFT "Enable VkFFT GPU-accelerated FFT backend" OFF)
 
+find_package(ZLIB REQUIRED)
+
 set(RTL_STREAM_SOURCES
     rtl_stream.c
     rtl_stream_server.c
@@ -104,6 +106,7 @@ set(RTL_STREAM_SOURCES
     rtl_dsp.c
     rtl_nco.c
     rtl_ring.c
+    rtl_codec.c
 )
 
 if(ENABLE_VKFFT)
@@ -148,6 +151,7 @@ if(ENABLE_VKFFT)
         ${LIBUSB_LIBRARIES}
         ${CMAKE_THREAD_LIBS_INIT}
         ${VULKAN_TARGET}
+        ${ZLIB_LIBRARIES}
     )
     target_include_directories(rtl_stream PRIVATE
         /usr/include/glslang/Include
@@ -156,6 +160,7 @@ if(ENABLE_VKFFT)
         ${vkfft_SOURCE_DIR}
         ${vkfft_SOURCE_DIR}/vkFFT
     )
+    target_include_directories(rtl_stream PRIVATE ${ZLIB_INCLUDE_DIRS})
     target_compile_definitions(rtl_stream PRIVATE HAVE_VKFFT VKFFT_BACKEND=0)
 
     find_library(GLSLANG_LIB glslang)
@@ -188,9 +193,11 @@ if(ENABLE_VKFFT)
 else()
     list(APPEND RTL_STREAM_SOURCES fft/fft_cpu.c)
     add_executable(rtl_stream ${RTL_STREAM_SOURCES})
+    target_include_directories(rtl_stream PRIVATE ${ZLIB_INCLUDE_DIRS})
     target_link_libraries(rtl_stream rtlsdr_static
         ${LIBUSB_LIBRARIES}
         ${CMAKE_THREAD_LIBS_INIT}
+        ${ZLIB_LIBRARIES}
     )
 endif()
 

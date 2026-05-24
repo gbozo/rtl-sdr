@@ -38,6 +38,7 @@ int rtlsdr_stream_encode_req(unsigned char *buf, const struct rtlsdr_stream_req 
 	put64(buf + 12, req->rate);
 	put64(buf + 20, req->bandwidth);
 	buf[28] = req->mode;
+	buf[29] = req->codec;
 	return RTLSTREAM_REQ_SIZE;
 }
 
@@ -50,6 +51,7 @@ int rtlsdr_stream_decode_req(struct rtlsdr_stream_req *req, const unsigned char 
 	req->rate      = get64(buf + 12);
 	req->bandwidth = get64(buf + 20);
 	req->mode      = buf[28];
+	req->codec     = buf[29];
 	return 0;
 }
 
@@ -74,6 +76,7 @@ int rtlsdr_stream_encode_fft_hdr(unsigned char *buf, const struct rtlsdr_stream_
 	put64(buf + 12, hdr->rate);
 	put64(buf + 20, hdr->seq);
 	put32(buf + 28, hdr->bins);
+	put32(buf + 32, hdr->payload_len);
 	return RTLSTREAM_FFT_HDR_SIZE;
 }
 
@@ -88,4 +91,26 @@ int rtlsdr_stream_encode_evt(unsigned char *buf, uint32_t type, uint64_t freq)
 		return RTLSTREAM_EVT_FREQ_SIZE;
 	}
 	return RTLSTREAM_EVT_HDR_SIZE;
+}
+
+int rtlsdr_stream_encode_evt_codec(unsigned char *buf, uint8_t codec)
+{
+	if (!buf)
+		return -1;
+	put32(buf, RTLSTREAM_MAGIC_EVT);
+	put32(buf + 4, RTLSTREAM_EVT_CODEC_CHANGE);
+	buf[8] = codec;
+	return RTLSTREAM_EVT_CODEC_SIZE;
+}
+
+int rtlsdr_stream_decode_evt_codec(const unsigned char *buf, uint8_t *codec)
+{
+	if (!buf || !codec)
+		return -1;
+	if (get32(buf) != RTLSTREAM_MAGIC_EVT)
+		return -1;
+	if (get32(buf + 4) != RTLSTREAM_EVT_CODEC_CHANGE)
+		return -1;
+	*codec = buf[8];
+	return 0;
 }

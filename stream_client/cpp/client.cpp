@@ -97,15 +97,17 @@ void StreamClient::sendAll(const uint8_t *buf, size_t len)
 }
 
 void StreamClient::request(uint64_t freq, uint64_t rate,
-                           uint64_t bandwidth, uint8_t mode)
+                           uint64_t bandwidth, uint8_t mode,
+                           uint8_t codec)
 {
-	uint8_t buf[29];
+	uint8_t buf[30];
 	put32(buf, RTLSTREAM_MAGIC_REQ);
 	put64(buf + 4,  freq);
 	put64(buf + 12, rate);
 	put64(buf + 20, bandwidth);
 	buf[28] = mode;
-	sendAll(buf, 29);
+	buf[29] = codec;
+	sendAll(buf, 30);
 }
 
 iq_hdr StreamClient::readIQ(std::vector<int16_t> &samples)
@@ -133,15 +135,16 @@ iq_hdr StreamClient::readIQ(std::vector<int16_t> &samples)
 
 fft_hdr StreamClient::readFFT(std::vector<float> &power)
 {
-	uint8_t hbuf[32];
-	recvAll(hbuf, 32);
+	uint8_t hbuf[36];
+	recvAll(hbuf, 36);
 
 	fft_hdr hdr;
-	hdr.magic = get32(hbuf);
-	hdr.freq  = get64(hbuf + 4);
-	hdr.rate  = get64(hbuf + 12);
-	hdr.seq   = get64(hbuf + 20);
-	hdr.bins  = get32(hbuf + 28);
+	hdr.magic       = get32(hbuf);
+	hdr.freq        = get64(hbuf + 4);
+	hdr.rate        = get64(hbuf + 12);
+	hdr.seq         = get64(hbuf + 20);
+	hdr.bins        = get32(hbuf + 28);
+	hdr.payload_len = get32(hbuf + 32);
 
 	if (hdr.magic != RTLSTREAM_MAGIC_FFT)
 		throw std::runtime_error("bad FFT frame magic");
@@ -149,8 +152,14 @@ fft_hdr StreamClient::readFFT(std::vector<float> &power)
 	if ((size_t)hdr.bins > power.size())
 		power.resize((size_t)hdr.bins);
 
-	size_t nbytes = (size_t)hdr.bins * sizeof(float);
-	recvAll(reinterpret_cast<uint8_t *>(power.data()), nbytes);
+	size_t raw_bytes = (size_t)hdr.bins * sizeof(float);
+	if (hdr.payload_len == raw_bytes) {
+		recvAll(reinterpret_cast<uint8_t *>(power.data()), raw_bytes);
+	} else {
+		std::vector<uint8_t> tmp((size_t)hdr.payload_len);
+		recvAll(tmp.data(), (size_t)hdr.payload_len);
+		std::memset(power.data(), 0, raw_bytes);
+	}
 
 	return hdr;
 }

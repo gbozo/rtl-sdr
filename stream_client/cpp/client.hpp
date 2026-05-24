@@ -16,6 +16,11 @@ constexpr uint32_t RTLSTREAM_MAGIC_EVT = 0x52545345;
 constexpr uint8_t RTLSTREAM_MODE_IQ  = 0;
 constexpr uint8_t RTLSTREAM_MODE_FFT = 1;
 
+constexpr uint8_t RTLSTREAM_CODEC_NONE       = 0;
+constexpr uint8_t RTLSTREAM_CODEC_ADPCM      = 1;
+constexpr uint8_t RTLSTREAM_CODEC_DEFLATE    = 2;
+constexpr uint8_t RTLSTREAM_CODEC_DEFLATE_FIXED = 3;
+
 struct iq_hdr {
 	uint32_t magic;
 	uint64_t freq;
@@ -30,6 +35,7 @@ struct fft_hdr {
 	uint64_t rate;
 	uint64_t seq;
 	uint32_t bins;
+	uint32_t payload_len;
 };
 
 class StreamClient {
@@ -41,7 +47,8 @@ public:
 	void close();
 
 	void request(uint64_t freq, uint64_t rate,
-	             uint64_t bandwidth, uint8_t mode);
+	             uint64_t bandwidth, uint8_t mode,
+	             uint8_t codec = RTLSTREAM_CODEC_NONE);
 
 	iq_hdr readIQ(std::vector<int16_t> &samples);
 	fft_hdr readFFT(std::vector<float> &power);
