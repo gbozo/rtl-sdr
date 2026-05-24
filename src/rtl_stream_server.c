@@ -45,13 +45,9 @@ static void iq_client_handler(struct rtlsdr_client *cl)
 	uint64_t seq = 0;
 	uint32_t wp, rp;
 	size_t out_len;
-	int pipefd[2] = {-1, -1};
 
 	out_buf = (int16_t *)malloc(OUTPUT_BUF_SIZE);
 	if (!out_buf)
-		goto done;
-
-	if (pipe(pipefd) < 0)
 		goto done;
 
 	while (srv->running && cl->active) {
@@ -110,12 +106,12 @@ static void iq_client_handler(struct rtlsdr_client *cl)
 				rtlsdr_stream_encode_iq_hdr(hdr_buf, &iq_hdr);
 				data_bytes = out_len * sizeof(int16_t);
 
-				write(pipefd[1], hdr_buf,
-				      RTLSTREAM_IQ_HDR_SIZE);
-				write(pipefd[1], out_buf, data_bytes);
-				if (splice(pipefd[0], NULL, cl->fd, NULL,
-					   RTLSTREAM_IQ_HDR_SIZE +
-					   data_bytes, 0) < 0)
+				if (send(cl->fd, hdr_buf,
+					 RTLSTREAM_IQ_HDR_SIZE,
+					 MSG_NOSIGNAL) < 0)
+					goto done;
+				if (send(cl->fd, out_buf,
+					 data_bytes, MSG_NOSIGNAL) < 0)
 					goto done;
 			}
 		}
@@ -124,8 +120,6 @@ static void iq_client_handler(struct rtlsdr_client *cl)
 	}
 
 done:
-	if (pipefd[0] >= 0) close(pipefd[0]);
-	if (pipefd[1] >= 0) close(pipefd[1]);
 	free(out_buf);
 }
 

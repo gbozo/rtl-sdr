@@ -123,27 +123,22 @@ class RtlsdrStreamClient {
 
   _recv(len) {
     return new Promise((resolve, reject) => {
-      const buf = Buffer.alloc(len);
-      let offset = 0;
-
-      const onData = (chunk) => {
-        chunk.copy(buf, offset);
-        offset += chunk.length;
-        if (offset >= len) {
-          this.socket.removeListener('data', onData);
+      const tryRead = () => {
+        const chunk = this.socket.read(len);
+        if (chunk !== null) {
+          this.socket.removeListener('readable', tryRead);
           this.socket.removeListener('error', onError);
-          resolve(buf);
+          resolve(chunk);
         }
       };
-
       const onError = (err) => {
-        this.socket.removeListener('data', onData);
+        this.socket.removeListener('readable', tryRead);
         this.socket.removeListener('error', onError);
         reject(err);
       };
-
-      this.socket.on('data', onData);
+      this.socket.on('readable', tryRead);
       this.socket.on('error', onError);
+      tryRead();
     });
   }
 }
