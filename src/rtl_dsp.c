@@ -72,16 +72,22 @@ static inline int stage_run(struct dsp_stage *st,
 {
 	st->delay_i[st->wp] = in_i;
 	st->delay_q[st->wp] = in_q;
-	if (++st->wp == st->num_taps) st->wp = 0;
+	st->wp++;
+	if (st->wp >= st->num_taps * 2) {
+		memmove(st->delay_i, st->delay_i + st->num_taps,
+			st->num_taps * sizeof(double));
+		memmove(st->delay_q, st->delay_q + st->num_taps,
+			st->num_taps * sizeof(double));
+		st->wp -= st->num_taps;
+	}
 	if (++st->counter >= st->decimation) {
 		double sum_i = 0.0, sum_q = 0.0;
-		int idx = st->wp;
+		int base = st->wp - 1;
 		st->counter = 0;
-		for (int j = 0; j < st->num_taps; j++) {
-			if (--idx < 0) idx = st->num_taps - 1;
-			sum_i += st->coeffs[j] * st->delay_i[idx];
-			sum_q += st->coeffs[j] * st->delay_q[idx];
-		}
+		for (int j = 0; j < st->num_taps; j++)
+			sum_i += st->coeffs[j] * st->delay_i[base - j];
+		for (int j = 0; j < st->num_taps; j++)
+			sum_q += st->coeffs[j] * st->delay_q[base - j];
 		*out_i = sum_i;
 		*out_q = sum_q;
 		return 1;
@@ -475,11 +481,11 @@ static int stage_init(struct dsp_stage *st, int decimation,
 	st->decimation = decimation;
 	st->num_taps   = num_taps;
 	st->counter    = 0;
-	st->wp         = 0;
+	st->wp         = num_taps;
 
 	st->coeffs  = (double *)calloc(num_taps, sizeof(double));
-	st->delay_i = (double *)calloc(num_taps, sizeof(double));
-	st->delay_q = (double *)calloc(num_taps, sizeof(double));
+	st->delay_i = (double *)calloc(num_taps * 2, sizeof(double));
+	st->delay_q = (double *)calloc(num_taps * 2, sizeof(double));
 	if (!st->coeffs || !st->delay_i || !st->delay_q)
 		return -1;
 
@@ -600,15 +606,15 @@ struct rtlsdr_dsp *rtlsdr_dsp_create(uint64_t input_rate,
 				num_taps = 1;
 				cutoff = 0.5;
 				st->coeffs = (double *)calloc(1, sizeof(double));
-				st->delay_i = (double *)calloc(1, sizeof(double));
-				st->delay_q = (double *)calloc(1, sizeof(double));
+				st->delay_i = (double *)calloc(2, sizeof(double));
+				st->delay_q = (double *)calloc(2, sizeof(double));
 				if (!st->coeffs || !st->delay_i || !st->delay_q)
 					goto fail;
 				st->coeffs[0] = 1.0;
 				st->num_taps = 1;
 				st->decimation = 1;
 				st->counter = 0;
-				st->wp = 0;
+				st->wp = 1;
 			} else {
 				num_taps = 64;
 				cutoff = 0.45 / (double)R_stage;
@@ -679,9 +685,9 @@ void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp)
 
 	for (int i = 0; i < dsp->num_stages; i++) {
 		struct dsp_stage *st = &dsp->stages[i];
-		memset(st->delay_i, 0, st->num_taps * sizeof(double));
-		memset(st->delay_q, 0, st->num_taps * sizeof(double));
-		st->wp = 0;
+		memset(st->delay_i, 0, st->num_taps * 2 * sizeof(double));
+		memset(st->delay_q, 0, st->num_taps * 2 * sizeof(double));
+		st->wp = st->num_taps;
 		st->counter = 0;
 	}
 }
