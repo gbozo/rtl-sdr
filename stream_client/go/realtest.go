@@ -111,10 +111,13 @@ func main() {
 					fmt.Fprintf(os.Stderr, "FFT read: %v\n", err)
 					return
 				}
+				if i == 0 {
+					fmt.Fprintf(os.Stderr, "FFT power slice: len=%d cap=%d\n", len(power), cap(power))
+				}
 
 				if i == 0 {
-					fmt.Printf("FFT: %d bins, %d Hz/line\n",
-						hdr.Bins, hdr.Rate/uint64(hdr.Bins))
+					fmt.Printf("FFT: %d bins, %d Hz/line (capture_rate=%d)\n",
+					hdr.Bins, 2400000/uint64(hdr.Bins), 2400000)
 				}
 
 				p := make([]float64, hdr.Bins)
@@ -130,8 +133,18 @@ func main() {
 				sort.Float64s(p)
 				t5 := p[len(p)-5:]
 				if i < 3 || i%25 == 24 {
-					fmt.Printf("FFT #%d: max=%.0f avg=%.0f top5=%v\n",
-						i, mx, avg, t5)
+					// Find some large values
+					var largeVals []float32
+					for _, v := range power {
+						if v > 1000 {
+							largeVals = append(largeVals, v)
+						}
+						if len(largeVals) >= 5 {
+							break
+						}
+					}
+					fmt.Printf("FFT #%d: first4=%v last4=%v large=%v max=%.0f avg=%.0f top5=%v\n",
+						i, power[:4], power[len(power)-4:], largeVals, mx, avg, t5)
 				}
 			}
 			fmt.Println("FFT done (200 frames)")

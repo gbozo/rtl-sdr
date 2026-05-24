@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,7 +8,9 @@
 #include <math.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #include "rtl_stream_server.h"
 #include "rtl_stream_proto.h"
@@ -40,9 +44,13 @@ static void iq_client_handler(struct rtlsdr_client *cl)
 	uint64_t seq = 0;
 	uint32_t wp, rp;
 	size_t out_len;
+	int pipefd[2] = {-1, -1};
 
 	out_buf = (int16_t *)malloc(OUTPUT_BUF_SIZE);
 	if (!out_buf)
+		goto done;
+
+	if (pipe(pipefd) < 0)
 		goto done;
 
 	while (srv->running && cl->active) {
@@ -91,18 +99,22 @@ static void iq_client_handler(struct rtlsdr_client *cl)
 
 			if (out_len > 0) {
 				struct rtlsdr_stream_iq_hdr iq_hdr;
+				size_t data_bytes;
+
 				iq_hdr.magic    = RTLSTREAM_MAGIC_IQ;
 				iq_hdr.freq     = cl->freq;
 				iq_hdr.rate     = cl->rate;
 				iq_hdr.seq      = seq++;
 				iq_hdr.nsamples = (uint32_t)out_len;
 				rtlsdr_stream_encode_iq_hdr(hdr_buf, &iq_hdr);
+				data_bytes = out_len * sizeof(int16_t);
 
-				if (send(cl->fd, hdr_buf,
-					 RTLSTREAM_IQ_HDR_SIZE, 0) < 0)
-					goto done;
-				if (send(cl->fd, out_buf,
-					 out_len * sizeof(int16_t), 0) < 0)
+				write(pipefd[1], hdr_buf,
+				      RTLSTREAM_IQ_HDR_SIZE);
+				write(pipefd[1], out_buf, data_bytes);
+				if (splice(pipefd[0], NULL, cl->fd, NULL,
+					   RTLSTREAM_IQ_HDR_SIZE +
+					   data_bytes, 0) < 0)
 					goto done;
 			}
 		}
@@ -111,6 +123,8 @@ static void iq_client_handler(struct rtlsdr_client *cl)
 	}
 
 done:
+	if (pipefd[0] >= 0) close(pipefd[0]);
+	if (pipefd[1] >= 0) close(pipefd[1]);
 	free(out_buf);
 }
 
@@ -121,6 +135,7 @@ static void fft_client_handler(struct rtlsdr_client *cl)
 	int idx = (int)(cl - srv->clients);
 	uint32_t last_seq = (uint32_t)-1;
 	struct timespec ts;
+	static int debug_count = 0;
 
 	fprintf(stderr, "fft client %d: connected, bins=%d\n",
 		idx, srv->fft_bins);
@@ -151,14 +166,41 @@ static void fft_client_handler(struct rtlsdr_client *cl)
 			last_seq = srv->fft_seq;
 
 			rtlsdr_stream_encode_fft_hdr(hdr_buf, &fft_hdr);
-			pthread_mutex_unlock(&srv->fft_mutex);
 
 			if (send(cl->fd, hdr_buf,
-				 RTLSTREAM_FFT_HDR_SIZE, 0) < 0)
+				 RTLSTREAM_FFT_HDR_SIZE,
+				 MSG_NOSIGNAL) < 0) {
+				pthread_mutex_unlock(&srv->fft_mutex);
 				goto done;
+			}
+			/* Debug: print first few FFT power values */
+			if (debug_count < 3) {
+				int dbg_i;
+				fprintf(stderr, "FFT power[0..15]:");
+				for (dbg_i = 0; dbg_i < 16; dbg_i++)
+					fprintf(stderr, " %.2f", srv->fft_power[dbg_i]);
+				fprintf(stderr, "\n");
+				fprintf(stderr, "FFT power[256..263]:");
+				for (dbg_i = 256; dbg_i < 264; dbg_i++)
+					fprintf(stderr, " %.2f", srv->fft_power[dbg_i]);
+				fprintf(stderr, "\n");
+				fprintf(stderr, "FFT power[512..519]:");
+				for (dbg_i = 512; dbg_i < 520; dbg_i++)
+					fprintf(stderr, " %.2f", srv->fft_power[dbg_i]);
+				fprintf(stderr, "\n");
+				fprintf(stderr, "FFT power[1016..1023]:");
+				for (dbg_i = 1016; dbg_i < 1024; dbg_i++)
+					fprintf(stderr, " %.2f", srv->fft_power[dbg_i]);
+				fprintf(stderr, "\n");
+				debug_count++;
+			}
 			if (send(cl->fd, srv->fft_power,
-				 srv->fft_bins * sizeof(float), 0) < 0)
+				 srv->fft_bins * sizeof(float),
+				 MSG_NOSIGNAL) < 0) {
+				pthread_mutex_unlock(&srv->fft_mutex);
 				goto done;
+			}
+			pthread_mutex_unlock(&srv->fft_mutex);
 		} else {
 			pthread_mutex_unlock(&srv->fft_mutex);
 		}
@@ -286,6 +328,8 @@ static void *fft_compute_thread(void *arg)
 				for (i = 0; i < srv->fft_bins; i++) {
 					srv->fft_power[i] = srv->fft_acc[i] /
 							    (float)accum_count;
+					srv->fft_power[i] = 10.0f *
+						log10f(srv->fft_power[i] + 1e-10f);
 					srv->fft_acc[i] = 0.0f;
 				}
 				srv->fft_seq++;
@@ -467,6 +511,12 @@ static int accept_client(struct rtlsdr_server *srv, int listen_fd)
 		pthread_mutex_unlock(&srv->client_lock);
 		return 0;
 	}
+	{
+		int one = 1;
+		setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY,
+			   &one, sizeof(one));
+	}
+
 	memset(&srv->clients[idx], 0, sizeof(srv->clients[idx]));
 	srv->clients[idx].fd       = client_fd;
 	srv->clients[idx].active   = 1;

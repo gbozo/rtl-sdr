@@ -44,7 +44,7 @@ int main(int argc, char **argv)
 	printf("Receiving I/Q frames (Ctrl+C to stop)...\n");
 
 	while (running) {
-		if (rtlsdr_stream_read_iq(ctx, &hdr, samples, 2048) < 0)
+		if (rtlsdr_stream_read_iq(ctx, &hdr, samples, 4096) < 0)
 			break;
 		printf("I/Q frame: freq=%lu rate=%lu seq=%lu "
 		       "sample[0]=(%d,%d)\n",

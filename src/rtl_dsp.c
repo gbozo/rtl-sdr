@@ -3,6 +3,7 @@
 #include <math.h>
 
 #include "rtl_dsp.h"
+#include "rtl_nco.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -27,8 +28,8 @@ struct rtlsdr_dsp {
 	uint64_t bandwidth;
 	uint64_t freq_offset;
 
-	double   phase;
-	double   phase_inc;
+	uint32_t nco_phase;
+	uint32_t nco_phase_inc;
 
 	int      num_stages;
 	struct dsp_stage stages[MAX_STAGES];
@@ -71,13 +72,13 @@ static inline int stage_run(struct dsp_stage *st,
 {
 	st->delay_i[st->wp] = in_i;
 	st->delay_q[st->wp] = in_q;
-	st->wp = (st->wp + 1) % st->num_taps;
+	if (++st->wp == st->num_taps) st->wp = 0;
 	if (++st->counter >= st->decimation) {
 		double sum_i = 0.0, sum_q = 0.0;
-		int wp = st->wp;
+		int idx = st->wp;
 		st->counter = 0;
 		for (int j = 0; j < st->num_taps; j++) {
-			int idx = (wp - 1 - j + st->num_taps) % st->num_taps;
+			if (--idx < 0) idx = st->num_taps - 1;
 			sum_i += st->coeffs[j] * st->delay_i[idx];
 			sum_q += st->coeffs[j] * st->delay_q[idx];
 		}
@@ -99,23 +100,20 @@ static int process_t01(struct rtlsdr_dsp *dsp,
 	double out_i, out_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &out_i, &out_q)) {
-			if (out_i > 32767.0) out_i = 32767.0;
-			if (out_i < -32768.0) out_i = -32768.0;
-			if (out_q > 32767.0) out_q = 32767.0;
-			if (out_q < -32768.0) out_q = -32768.0;
+			out_i = fmin(fmax(out_i, -32768.0), 32767.0);
+			out_q = fmin(fmax(out_q, -32768.0), 32767.0);
 			output[out_idx++] = (int16_t)out_i;
 			output[out_idx++] = (int16_t)out_q;
 		}
@@ -134,23 +132,20 @@ static int process_t02(struct rtlsdr_dsp *dsp,
 	double out_i, out_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &out_i, &out_q)) {
-			if (out_i > 32767.0) out_i = 32767.0;
-			if (out_i < -32768.0) out_i = -32768.0;
-			if (out_q > 32767.0) out_q = 32767.0;
-			if (out_q < -32768.0) out_q = -32768.0;
+			out_i = fmin(fmax(out_i, -32768.0), 32767.0);
+			out_q = fmin(fmax(out_q, -32768.0), 32767.0);
 			output[out_idx++] = (int16_t)out_i;
 			output[out_idx++] = (int16_t)out_q;
 		}
@@ -169,23 +164,20 @@ static int process_t03(struct rtlsdr_dsp *dsp,
 	double out_i, out_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &out_i, &out_q)) {
-			if (out_i > 32767.0) out_i = 32767.0;
-			if (out_i < -32768.0) out_i = -32768.0;
-			if (out_q > 32767.0) out_q = 32767.0;
-			if (out_q < -32768.0) out_q = -32768.0;
+			out_i = fmin(fmax(out_i, -32768.0), 32767.0);
+			out_q = fmin(fmax(out_q, -32768.0), 32767.0);
 			output[out_idx++] = (int16_t)out_i;
 			output[out_idx++] = (int16_t)out_q;
 		}
@@ -207,24 +199,21 @@ static int process_t04(struct rtlsdr_dsp *dsp,
 	double s1o_i, s1o_q, s2o_i, s2o_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &s1o_i, &s1o_q)) {
 			if (stage_run(s2, s1o_i, s1o_q, &s2o_i, &s2o_q)) {
-				if (s2o_i > 32767.0) s2o_i = 32767.0;
-				if (s2o_i < -32768.0) s2o_i = -32768.0;
-				if (s2o_q > 32767.0) s2o_q = 32767.0;
-				if (s2o_q < -32768.0) s2o_q = -32768.0;
+				s2o_i = fmin(fmax(s2o_i, -32768.0), 32767.0);
+				s2o_q = fmin(fmax(s2o_q, -32768.0), 32767.0);
 				output[out_idx++] = (int16_t)s2o_i;
 				output[out_idx++] = (int16_t)s2o_q;
 			}
@@ -245,24 +234,21 @@ static int process_t05(struct rtlsdr_dsp *dsp,
 	double s1o_i, s1o_q, s2o_i, s2o_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &s1o_i, &s1o_q)) {
 			if (stage_run(s2, s1o_i, s1o_q, &s2o_i, &s2o_q)) {
-				if (s2o_i > 32767.0) s2o_i = 32767.0;
-				if (s2o_i < -32768.0) s2o_i = -32768.0;
-				if (s2o_q > 32767.0) s2o_q = 32767.0;
-				if (s2o_q < -32768.0) s2o_q = -32768.0;
+				s2o_i = fmin(fmax(s2o_i, -32768.0), 32767.0);
+				s2o_q = fmin(fmax(s2o_q, -32768.0), 32767.0);
 				output[out_idx++] = (int16_t)s2o_i;
 				output[out_idx++] = (int16_t)s2o_q;
 			}
@@ -286,25 +272,22 @@ static int process_t06(struct rtlsdr_dsp *dsp,
 	double s1o_i, s1o_q, s2o_i, s2o_q, s3o_i, s3o_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &s1o_i, &s1o_q)) {
 			if (stage_run(s2, s1o_i, s1o_q, &s2o_i, &s2o_q)) {
 				if (stage_run(s3, s2o_i, s2o_q, &s3o_i, &s3o_q)) {
-					if (s3o_i > 32767.0) s3o_i = 32767.0;
-					if (s3o_i < -32768.0) s3o_i = -32768.0;
-					if (s3o_q > 32767.0) s3o_q = 32767.0;
-					if (s3o_q < -32768.0) s3o_q = -32768.0;
+					s3o_i = fmin(fmax(s3o_i, -32768.0), 32767.0);
+					s3o_q = fmin(fmax(s3o_q, -32768.0), 32767.0);
 					output[out_idx++] = (int16_t)s3o_i;
 					output[out_idx++] = (int16_t)s3o_q;
 				}
@@ -327,25 +310,22 @@ static int process_t07(struct rtlsdr_dsp *dsp,
 	double s1o_i, s1o_q, s2o_i, s2o_q, s3o_i, s3o_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &s1o_i, &s1o_q)) {
 			if (stage_run(s2, s1o_i, s1o_q, &s2o_i, &s2o_q)) {
 				if (stage_run(s3, s2o_i, s2o_q, &s3o_i, &s3o_q)) {
-					if (s3o_i > 32767.0) s3o_i = 32767.0;
-					if (s3o_i < -32768.0) s3o_i = -32768.0;
-					if (s3o_q > 32767.0) s3o_q = 32767.0;
-					if (s3o_q < -32768.0) s3o_q = -32768.0;
+					s3o_i = fmin(fmax(s3o_i, -32768.0), 32767.0);
+					s3o_q = fmin(fmax(s3o_q, -32768.0), 32767.0);
 					output[out_idx++] = (int16_t)s3o_i;
 					output[out_idx++] = (int16_t)s3o_q;
 				}
@@ -371,26 +351,23 @@ static int process_t08(struct rtlsdr_dsp *dsp,
 	double s1o_i, s1o_q, s2o_i, s2o_q, s3o_i, s3o_q, s4o_i, s4o_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &s1o_i, &s1o_q)) {
 			if (stage_run(s2, s1o_i, s1o_q, &s2o_i, &s2o_q)) {
 				if (stage_run(s3, s2o_i, s2o_q, &s3o_i, &s3o_q)) {
 					if (stage_run(s4, s3o_i, s3o_q, &s4o_i, &s4o_q)) {
-						if (s4o_i > 32767.0) s4o_i = 32767.0;
-						if (s4o_i < -32768.0) s4o_i = -32768.0;
-						if (s4o_q > 32767.0) s4o_q = 32767.0;
-						if (s4o_q < -32768.0) s4o_q = -32768.0;
+		s4o_i = fmin(fmax(s4o_i, -32768.0), 32767.0);
+					s4o_q = fmin(fmax(s4o_q, -32768.0), 32767.0);
 						output[out_idx++] = (int16_t)s4o_i;
 						output[out_idx++] = (int16_t)s4o_q;
 					}
@@ -415,26 +392,23 @@ static int process_t09(struct rtlsdr_dsp *dsp,
 	double s1o_i, s1o_q, s2o_i, s2o_q, s3o_i, s3o_q, s4o_i, s4o_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &s1o_i, &s1o_q)) {
 			if (stage_run(s2, s1o_i, s1o_q, &s2o_i, &s2o_q)) {
 				if (stage_run(s3, s2o_i, s2o_q, &s3o_i, &s3o_q)) {
 					if (stage_run(s4, s3o_i, s3o_q, &s4o_i, &s4o_q)) {
-						if (s4o_i > 32767.0) s4o_i = 32767.0;
-						if (s4o_i < -32768.0) s4o_i = -32768.0;
-						if (s4o_q > 32767.0) s4o_q = 32767.0;
-						if (s4o_q < -32768.0) s4o_q = -32768.0;
+		s4o_i = fmin(fmax(s4o_i, -32768.0), 32767.0);
+					s4o_q = fmin(fmax(s4o_q, -32768.0), 32767.0);
 						output[out_idx++] = (int16_t)s4o_i;
 						output[out_idx++] = (int16_t)s4o_q;
 					}
@@ -462,27 +436,24 @@ static int process_t10(struct rtlsdr_dsp *dsp,
 	double s1o_i, s1o_q, s2o_i, s2o_q, s3o_i, s3o_q, s4o_i, s4o_q, s5o_i, s5o_q;
 
 	while (in_idx + 1 < input_len) {
-		double cos_ph = cos(dsp->phase);
-		double sin_ph = sin(dsp->phase);
-		double mix_i = (double)input[in_idx] * cos_ph +
-			       (double)input[in_idx + 1] * sin_ph;
-		double mix_q = (double)input[in_idx + 1] * cos_ph -
-			       (double)input[in_idx] * sin_ph;
+		double sin_ph, cos_ph;
+		double mix_i, mix_q;
+		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
+		mix_i = (double)input[in_idx] * cos_ph +
+			(double)input[in_idx + 1] * sin_ph;
+		mix_q = (double)input[in_idx + 1] * cos_ph -
+			(double)input[in_idx] * sin_ph;
 		in_idx += 2;
 
-		dsp->phase += dsp->phase_inc;
-		if (dsp->phase >= 2.0 * M_PI) dsp->phase -= 2.0 * M_PI;
-		if (dsp->phase < 0.0) dsp->phase += 2.0 * M_PI;
+		dsp->nco_phase += dsp->nco_phase_inc;
 
 		if (stage_run(s1, mix_i, mix_q, &s1o_i, &s1o_q)) {
 			if (stage_run(s2, s1o_i, s1o_q, &s2o_i, &s2o_q)) {
 				if (stage_run(s3, s2o_i, s2o_q, &s3o_i, &s3o_q)) {
 					if (stage_run(s4, s3o_i, s3o_q, &s4o_i, &s4o_q)) {
 						if (stage_run(s5, s4o_i, s4o_q, &s5o_i, &s5o_q)) {
-							if (s5o_i > 32767.0) s5o_i = 32767.0;
-							if (s5o_i < -32768.0) s5o_i = -32768.0;
-							if (s5o_q > 32767.0) s5o_q = 32767.0;
-							if (s5o_q < -32768.0) s5o_q = -32768.0;
+		s5o_i = fmin(fmax(s5o_i, -32768.0), 32767.0);
+						s5o_q = fmin(fmax(s5o_q, -32768.0), 32767.0);
 							output[out_idx++] = (int16_t)s5o_i;
 							output[out_idx++] = (int16_t)s5o_q;
 						}
@@ -528,7 +499,6 @@ struct rtlsdr_dsp *rtlsdr_dsp_create(uint64_t input_rate,
 	int target_stages;
 	int stages_r[MAX_STAGES];
 	int actual_stages;
-	double phase_inc;
 
 	if (input_rate == 0 || output_rate == 0 || output_rate > input_rate)
 		return NULL;
@@ -537,14 +507,15 @@ struct rtlsdr_dsp *rtlsdr_dsp_create(uint64_t input_rate,
 	if (!dsp)
 		return NULL;
 
+	nco_init();
+
 	dsp->input_rate  = input_rate;
 	dsp->output_rate = output_rate;
 	dsp->bandwidth   = bandwidth;
 	dsp->freq_offset = freq_offset;
 
-	phase_inc = 2.0 * M_PI * (double)freq_offset / (double)input_rate;
-	dsp->phase_inc = phase_inc;
-	dsp->phase = 0.0;
+	dsp->nco_phase_inc = (uint32_t)((double)freq_offset * 4294967296.0 / (double)input_rate);
+	dsp->nco_phase = 0;
 
 	R_total = (int)(input_rate / output_rate);
 	if (R_total < 1) R_total = 1;
@@ -704,7 +675,7 @@ void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp)
 	if (!dsp)
 		return;
 
-	dsp->phase = 0.0;
+	dsp->nco_phase = 0;
 
 	for (int i = 0; i < dsp->num_stages; i++) {
 		struct dsp_stage *st = &dsp->stages[i];

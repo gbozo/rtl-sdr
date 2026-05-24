@@ -272,6 +272,31 @@ struct fft_plan *fft_plan_create(int nfft)
 	if (res != VK_SUCCESS)
 		goto fail;
 
+	if (!plan->glslangInitialized) {
+		plan->glslangInitialized = 1;
+		glslang_initialize_process();
+	}
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.FFTdim = 1;
+        cfg.size[0] = (pfUINT)nfft;
+        cfg.numberBatches = 1;
+        cfg.makeForwardPlanOnly = 1;
+        cfg.physicalDevice = &plan->physicalDevice;
+        cfg.device = &plan->device;
+        cfg.queue = &plan->queue;
+        cfg.commandPool = &plan->commandPool;
+        cfg.fence = &plan->fence;
+        cfg.isCompilerInitialized = 1;
+        cfg.buffer = &plan->buffer;
+        cfg.bufferSize = &plan->bufferSize;
+
+        memset(&plan->app, 0, sizeof(plan->app));
+        if (initializeVkFFT(&plan->app, cfg) != VKFFT_SUCCESS)
+                goto fail;
+	plan->appInitialized = 1;
+
+	/* Create GPU buffers AFTER VkFFT initialization so we use the updated bufferSize */
 	bufUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 		VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	if (create_buffer(plan->device, plan->physicalDevice, plan->bufferSize,
@@ -283,30 +308,6 @@ struct fft_plan *fft_plan_create(int nfft)
 			  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
 			  &plan->stagingBuffer, &plan->stagingBufferMemory) < 0)
 		goto fail;
-
-	if (!plan->glslangInitialized) {
-		plan->glslangInitialized = 1;
-		glslang_initialize_process();
-	}
-
-	memset(&cfg, 0, sizeof(cfg));
-	cfg.FFTdim = 1;
-	cfg.size[0] = (pfUINT)nfft;
-	cfg.numberBatches = 1;
-	cfg.makeForwardPlanOnly = 1;
-	cfg.physicalDevice = &plan->physicalDevice;
-	cfg.device = &plan->device;
-	cfg.queue = &plan->queue;
-	cfg.commandPool = &plan->commandPool;
-	cfg.fence = &plan->fence;
-	cfg.isCompilerInitialized = 1;
-	cfg.buffer = &plan->buffer;
-	cfg.bufferSize = &plan->bufferSize;
-
-	memset(&plan->app, 0, sizeof(plan->app));
-	if (initializeVkFFT(&plan->app, cfg) != VKFFT_SUCCESS)
-		goto fail;
-	plan->appInitialized = 1;
 
 	return plan;
 
@@ -410,6 +411,7 @@ void fft_execute(struct fft_plan *plan, const float *in, float *out)
 		memcpy(out, data, plan->dataSize);
 		vkUnmapMemory(plan->device, plan->stagingBufferMemory);
 	}
+
 }
 
 float *fft_get_window(struct fft_plan *plan)

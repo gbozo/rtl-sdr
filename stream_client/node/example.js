@@ -22,7 +22,7 @@ async function main() {
     let frameCount = 0;
 
     while (true) {
-      const { hdr, samples } = await client.readIQ(2048);
+      const { hdr, samples } = await client.readIQ();
       console.log(`I/Q frame: freq=${hdr.freq} rate=${hdr.rate} seq=${hdr.seq} sample[0]=(${samples[0]},${samples[1]})`);
       frameCount++;
     }

@@ -102,6 +102,7 @@ set(RTL_STREAM_SOURCES
     rtl_stream_server.c
     rtl_stream_proto.c
     rtl_dsp.c
+    rtl_nco.c
     rtl_ring.c
 )
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 )
 
 const (
@@ -92,7 +93,7 @@ func (c *Client) ReadIQ(samples []int16) (*IQHdr, int, error) {
 		nw = len(samples)
 	}
 	for i := 0; i < nw; i++ {
-		samples[i] = int16(binary.BigEndian.Uint16(sbuf[i*2:]))
+		samples[i] = int16(binary.LittleEndian.Uint16(sbuf[i*2:]))
 	}
 
 	return hdr, nw, nil
@@ -127,8 +128,18 @@ func (c *Client) ReadFFT(power []float32) (*FFTHdr, []float32, error) {
 	if _, err := recvFull(c.conn, fbuf); err != nil {
 		return nil, nil, err
 	}
+	// Debug: print first few bytes and interpreted values
+	if nb >= 4 {
+		fmt.Fprintf(os.Stderr, "FFT raw bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+			fbuf[0], fbuf[1], fbuf[2], fbuf[3], fbuf[4], fbuf[5], fbuf[6], fbuf[7])
+		uintVal0 := binary.LittleEndian.Uint32(fbuf[0:4])
+		uintVal1 := binary.LittleEndian.Uint32(fbuf[4:8])
+		fmt.Fprintf(os.Stderr, "FFT uint32 values: 0x%08x 0x%08x\n", uintVal0, uintVal1)
+		fmt.Fprintf(os.Stderr, "FFT float32 values: %f %f\n", 
+			math.Float32frombits(uintVal0), math.Float32frombits(uintVal1))
+	}
 	for i := 0; i < nb; i++ {
-		power[i] = math.Float32frombits(binary.BigEndian.Uint32(fbuf[i*4:]))
+		power[i] = math.Float32frombits(binary.LittleEndian.Uint32(fbuf[i*4:]))
 	}
 
 	return hdr, power, nil

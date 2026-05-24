@@ -7,7 +7,7 @@
 #include "rtl_ring.h"
 #include "fft/fft_backend.h"
 
-#define RTLSTREAM_MAX_CLIENTS 32
+#define RTLSTREAM_MAX_CLIENTS 512
 
 #define FFT_DEFAULT_BINS  1024
 #define FFT_DEFAULT_STEP  4096

@@ -41,7 +41,7 @@ class RtlsdrStreamClient {
     await this._send(buf);
   }
 
-  async readIQ(sampleCount = 4096) {
+  async readIQ() {
     const hbuf = await this._recv(32);
     const hdr = {
       magic: hbuf.readUInt32BE(0),
@@ -59,13 +59,13 @@ class RtlsdrStreamClient {
     const sbuf = await this._recv(n * 2);
     const samples = new Int16Array(n);
     for (let i = 0; i < n; i++) {
-      samples[i] = sbuf.readInt16BE(i * 2);
+      samples[i] = sbuf.readInt16LE(i * 2);
     }
 
     return { hdr, samples };
   }
 
-  async readFFT(binCount) {
+  async readFFT() {
     const hbuf = await this._recv(32);
     const hdr = {
       magic: hbuf.readUInt32BE(0),
@@ -79,11 +79,11 @@ class RtlsdrStreamClient {
       throw new Error(`Bad FFT frame magic: 0x${hdr.magic.toString(16)}`);
     }
 
-    const n = binCount || hdr.bins;
+    const n = hdr.bins;
     const fbuf = await this._recv(n * 4);
     const power = new Float32Array(n);
     for (let i = 0; i < n; i++) {
-      power[i] = fbuf.readFloatBE(i * 4);
+      power[i] = fbuf.readFloatLE(i * 4);
     }
 
     return { hdr, power };

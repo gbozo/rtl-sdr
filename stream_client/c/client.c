@@ -142,13 +142,13 @@ int rtlsdr_stream_read_iq(rtlsdr_stream_ctx *ctx,
 	if (hdr->magic != RTLSTREAM_MAGIC_IQ)
 		return -1;
 
-	n = (int)hdr->nsamples * (int)sizeof(int16_t);
-	if (hdr->nsamples > (uint32_t)(max_samples * 2))
-		n = max_samples * 2 * (int)sizeof(int16_t);
-	if (recv_all(ctx->fd, samples, (size_t)n) < 0)
+	n = (int)hdr->nsamples;
+	if (n > max_samples)
+		n = max_samples;
+	if (recv_all(ctx->fd, samples, (size_t)n * sizeof(int16_t)) < 0)
 		return -1;
 
-	return 0;
+	return n;
 }
 
 int rtlsdr_stream_read_fft(rtlsdr_stream_ctx *ctx,
