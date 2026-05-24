@@ -35,6 +35,20 @@ struct rtlsdr_dsp {
 	int      num_stages;
 	struct dsp_stage stages[MAX_STAGES];
 
+	int      dc_remove;
+	double   dc_beta;
+	double   dc_est_i;
+	double   dc_est_q;
+
+	int      noise_blanker;
+	double   nb_alpha;
+	double   nb_threshold_sq;
+	double   nb_threshold_low_sq;
+	double   nb_avg_mag_sq;
+	int      nb_blank_count;
+	int      nb_guard;
+
+	void (*prep)(struct rtlsdr_dsp *, double *, double *);
 	int (*process_fn)(struct rtlsdr_dsp *, const int16_t *, size_t,
 	                  int16_t *, size_t *);
 };
@@ -96,6 +110,104 @@ static inline int stage_run(struct dsp_stage *st,
 	return 0;
 }
 
+/* ---------------------------------------------------------------
+ * Pre-processing: DC removal + noise blanker
+ *
+ * DC removal:  leaky-integrator 1-pole IIR high-pass filter
+ *   y[n] = x[n] - dcEst[n]
+ *   dcEst[n+1] = dcEst[n] + beta * y[n]
+ *   where beta = 2*pi*1.0 / sampleRate  (~1 Hz corner)
+ *
+ * Noise blanker:  dual-threshold impulse blanker with EMA tracking
+ *   of average |I+Q|^2.  Samples exceeding threshold*avg are blanked
+ *   with a guard window (default 8 samples).
+ *
+ * Both operate on raw I/Q *before* the NCO frequency shift.
+ *
+ * Four dedicated variants — no flag branches in the hot path.
+ * --------------------------------------------------------------- */
+
+static void prep_off(struct rtlsdr_dsp *dsp, double *i, double *q)
+{
+	(void)dsp;
+}
+
+static void prep_dc(struct rtlsdr_dsp *dsp, double *i, double *q)
+{
+	double yi = *i - dsp->dc_est_i;
+	double yq = *q - dsp->dc_est_q;
+	dsp->dc_est_i += dsp->dc_beta * yi;
+	dsp->dc_est_q += dsp->dc_beta * yq;
+	*i = yi;
+	*q = yq;
+}
+
+static void prep_nb(struct rtlsdr_dsp *dsp, double *i, double *q)
+{
+	double mag_sq, excess;
+	mag_sq = *i * *i + *q * *q;
+	dsp->nb_avg_mag_sq += dsp->nb_alpha *
+			      (mag_sq - dsp->nb_avg_mag_sq);
+
+	if (dsp->nb_blank_count > 0) {
+		*i = 0; *q = 0;
+		dsp->nb_blank_count--;
+	} else if (dsp->nb_avg_mag_sq > 0) {
+		if (mag_sq > dsp->nb_avg_mag_sq * dsp->nb_threshold_sq) {
+			*i = 0; *q = 0;
+			dsp->nb_blank_count = dsp->nb_guard;
+		} else if (mag_sq > dsp->nb_avg_mag_sq *
+				   dsp->nb_threshold_low_sq) {
+			excess = (mag_sq - dsp->nb_avg_mag_sq *
+			  dsp->nb_threshold_low_sq) /
+			 (dsp->nb_avg_mag_sq *
+			  (dsp->nb_threshold_sq -
+			   dsp->nb_threshold_low_sq));
+			if (excess > 0.5) {
+				*i = 0; *q = 0;
+				dsp->nb_blank_count = dsp->nb_guard;
+			}
+		}
+	}
+}
+
+static void prep_both(struct rtlsdr_dsp *dsp, double *i, double *q)
+{
+	double yi, yq, mag_sq, excess;
+
+	yi = *i - dsp->dc_est_i;
+	yq = *q - dsp->dc_est_q;
+	dsp->dc_est_i += dsp->dc_beta * yi;
+	dsp->dc_est_q += dsp->dc_beta * yq;
+	*i = yi;
+	*q = yq;
+
+	mag_sq = *i * *i + *q * *q;
+	dsp->nb_avg_mag_sq += dsp->nb_alpha *
+			      (mag_sq - dsp->nb_avg_mag_sq);
+
+	if (dsp->nb_blank_count > 0) {
+		*i = 0; *q = 0;
+		dsp->nb_blank_count--;
+	} else if (dsp->nb_avg_mag_sq > 0) {
+		if (mag_sq > dsp->nb_avg_mag_sq * dsp->nb_threshold_sq) {
+			*i = 0; *q = 0;
+			dsp->nb_blank_count = dsp->nb_guard;
+		} else if (mag_sq > dsp->nb_avg_mag_sq *
+				   dsp->nb_threshold_low_sq) {
+			excess = (mag_sq - dsp->nb_avg_mag_sq *
+				  dsp->nb_threshold_low_sq) /
+				 (dsp->nb_avg_mag_sq *
+				  (dsp->nb_threshold_sq -
+				   dsp->nb_threshold_low_sq));
+			if (excess > 0.5) {
+				*i = 0; *q = 0;
+				dsp->nb_blank_count = dsp->nb_guard;
+			}
+		}
+	}
+}
+
 /* ---- 1-stage loops: tiers 1-3 (BW >= 300k) ---- */
 
 static int process_t01(struct rtlsdr_dsp *dsp,
@@ -108,12 +220,13 @@ static int process_t01(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -140,12 +253,13 @@ static int process_t02(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -172,12 +286,13 @@ static int process_t03(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -207,12 +322,13 @@ static int process_t04(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -242,12 +358,13 @@ static int process_t05(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -280,12 +397,13 @@ static int process_t06(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -318,12 +436,13 @@ static int process_t07(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -359,12 +478,13 @@ static int process_t08(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -400,12 +520,13 @@ static int process_t09(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -444,12 +565,13 @@ static int process_t10(struct rtlsdr_dsp *dsp,
 
 	while (in_idx + 1 < input_len) {
 		double sin_ph, cos_ph;
-		double mix_i, mix_q;
+		double raw_i, raw_q, mix_i, mix_q;
+		raw_i = (double)input[in_idx];
+		raw_q = (double)input[in_idx + 1];
+		dsp->prep(dsp, &raw_i, &raw_q);
 		nco_sincos_u32(dsp->nco_phase, &sin_ph, &cos_ph);
-		mix_i = (double)input[in_idx] * cos_ph +
-			(double)input[in_idx + 1] * sin_ph;
-		mix_q = (double)input[in_idx + 1] * cos_ph -
-			(double)input[in_idx] * sin_ph;
+		mix_i = raw_i * cos_ph + raw_q * sin_ph;
+		mix_q = raw_q * cos_ph - raw_i * sin_ph;
 		in_idx += 2;
 
 		dsp->nco_phase += dsp->nco_phase_inc;
@@ -526,6 +648,7 @@ struct rtlsdr_dsp *rtlsdr_dsp_create(uint64_t input_rate,
 
 	dsp->nco_phase_inc = (uint32_t)((double)freq_offset * 4294967296.0 / (double)input_rate);
 	dsp->nco_phase = 0;
+	dsp->prep = prep_off;
 
 	R_total = (int)(input_rate / output_rate);
 	if (R_total < 1) R_total = 1;
@@ -687,6 +810,10 @@ void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp)
 		return;
 
 	dsp->nco_phase = 0;
+	dsp->dc_est_i = 0;
+	dsp->dc_est_q = 0;
+	dsp->nb_avg_mag_sq = 0;
+	dsp->nb_blank_count = 0;
 
 	for (int i = 0; i < dsp->num_stages; i++) {
 		struct dsp_stage *st = &dsp->stages[i];
@@ -695,4 +822,49 @@ void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp)
 		st->wp = st->num_taps;
 		st->counter = 0;
 	}
+}
+
+static void prep_select(struct rtlsdr_dsp *dsp)
+{
+	if (dsp->dc_remove && dsp->noise_blanker)
+		dsp->prep = prep_both;
+	else if (dsp->dc_remove)
+		dsp->prep = prep_dc;
+	else if (dsp->noise_blanker)
+		dsp->prep = prep_nb;
+	else
+		dsp->prep = prep_off;
+}
+
+void rtlsdr_dsp_set_dc_remove(struct rtlsdr_dsp *dsp, int enabled)
+{
+	if (!dsp)
+		return;
+	dsp->dc_remove = !!enabled;
+	if (dsp->dc_remove && dsp->input_rate > 0)
+		dsp->dc_beta = 2.0 * M_PI * 1.0 /
+			       (double)dsp->input_rate;
+	dsp->dc_est_i = 0;
+	dsp->dc_est_q = 0;
+	prep_select(dsp);
+}
+
+void rtlsdr_dsp_set_noise_blanker(struct rtlsdr_dsp *dsp, int enabled,
+				  float threshold)
+{
+	float low;
+	if (!dsp)
+		return;
+	dsp->noise_blanker = !!enabled;
+	if (threshold <= 0.0f)
+		threshold = 10.0f;
+	dsp->nb_threshold_sq = (double)threshold * (double)threshold;
+	low = threshold * 0.4f;
+	if (low < 3.0f) low = 3.0f;
+	dsp->nb_threshold_low_sq = (double)low * (double)low;
+	dsp->nb_alpha = 0.01;
+	dsp->nb_guard = 8;
+	dsp->nb_avg_mag_sq = 0;
+	dsp->nb_blank_count = 0;
+	prep_select(dsp);
 }

@@ -23,6 +23,9 @@ struct rtlsdr_client {
 	uint64_t  bandwidth;
 	uint8_t   mode;
 	uint8_t   codec;
+	uint8_t   dc_remove;
+	uint8_t   noise_blanker;
+	uint8_t   nb_threshold;
 
 	uint32_t  read_pos;
 	void     *dsp;

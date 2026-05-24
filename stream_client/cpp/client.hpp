@@ -21,6 +21,9 @@ constexpr uint8_t RTLSTREAM_CODEC_ADPCM      = 1;
 constexpr uint8_t RTLSTREAM_CODEC_DEFLATE    = 2;
 constexpr uint8_t RTLSTREAM_CODEC_DEFLATE_FIXED = 3;
 
+constexpr uint8_t RTLSTREAM_REQ_FLAG_DC_REMOVE     = 1 << 0;
+constexpr uint8_t RTLSTREAM_REQ_FLAG_NOISE_BLANKER = 1 << 1;
+
 struct iq_hdr {
 	uint32_t magic;
 	uint64_t freq;
@@ -49,6 +52,12 @@ public:
 	void request(uint64_t freq, uint64_t rate,
 	             uint64_t bandwidth, uint8_t mode,
 	             uint8_t codec = RTLSTREAM_CODEC_NONE);
+
+	void requestExt(uint64_t freq, uint64_t rate,
+	                uint64_t bandwidth, uint8_t mode,
+	                uint8_t codec,
+	                uint8_t dc_remove, uint8_t noise_blanker,
+	                uint8_t nb_threshold = 100);
 
 	iq_hdr readIQ(std::vector<int16_t> &samples);
 	fft_hdr readFFT(std::vector<float> &power);

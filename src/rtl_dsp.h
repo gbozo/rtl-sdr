@@ -18,4 +18,9 @@ int rtlsdr_dsp_process(struct rtlsdr_dsp *dsp,
 
 void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp);
 
+void rtlsdr_dsp_set_dc_remove(struct rtlsdr_dsp *dsp, int enabled);
+
+void rtlsdr_dsp_set_noise_blanker(struct rtlsdr_dsp *dsp, int enabled,
+				  float threshold);
+
 #endif

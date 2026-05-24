@@ -126,6 +126,26 @@ int rtlsdr_stream_request(rtlsdr_stream_ctx *ctx,
 	return send_all(ctx->fd, buf, 30) == 0 ? 0 : -1;
 }
 
+int rtlsdr_stream_request_ext(rtlsdr_stream_ctx *ctx,
+	uint64_t freq, uint64_t rate, uint64_t bandwidth,
+	uint8_t mode, uint8_t codec,
+	uint8_t dc_remove, uint8_t noise_blanker, uint8_t nb_threshold)
+{
+	unsigned char buf[32];
+
+	put32(buf, RTLSTREAM_MAGIC_REQ);
+	put64(buf + 4,  freq);
+	put64(buf + 12, rate);
+	put64(buf + 20, bandwidth);
+	buf[28] = mode;
+	buf[29] = codec;
+	buf[30] = (dc_remove ? RTLSTREAM_REQ_FLAG_DC_REMOVE : 0) |
+		  (noise_blanker ? RTLSTREAM_REQ_FLAG_NOISE_BLANKER : 0);
+	buf[31] = nb_threshold;
+
+	return send_all(ctx->fd, buf, 32) == 0 ? 0 : -1;
+}
+
 int rtlsdr_stream_read_iq(rtlsdr_stream_ctx *ctx,
 	struct rtlsdr_stream_iq_hdr *hdr, int16_t *samples, int max_samples)
 {

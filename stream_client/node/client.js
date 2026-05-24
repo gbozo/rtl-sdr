@@ -47,6 +47,20 @@ class RtlsdrStreamClient {
     await this._send(buf);
   }
 
+  async requestExt(freq, rate, bandwidth, mode, codec = 0,
+                   dcRemove = 0, noiseBlanker = 0, nbThreshold = 100) {
+    const buf = Buffer.alloc(32);
+    buf.writeUInt32BE(MAGIC_REQ, 0);
+    buf.writeBigUInt64BE(BigInt(freq), 4);
+    buf.writeBigUInt64BE(BigInt(rate), 12);
+    buf.writeBigUInt64BE(BigInt(bandwidth), 20);
+    buf[28] = mode;
+    buf[29] = codec;
+    buf[30] = (dcRemove ? 1 : 0) | (noiseBlanker ? 2 : 0);
+    buf[31] = nbThreshold;
+    await this._send(buf);
+  }
+
   async readIQ() {
     const hbuf = await this._recv(32);
     const hdr = {
@@ -134,7 +148,11 @@ class RtlsdrStreamClient {
   }
 }
 
+const REQ_FLAG_DC_REMOVE     = 1 << 0;
+const REQ_FLAG_NOISE_BLANKER = 1 << 1;
+
 module.exports = { RtlsdrStreamClient, MAGIC_REQ, MAGIC_IQ, MAGIC_FFT,
                    MAGIC_EVT, MODE_IQ, MODE_FFT,
                    CODEC_NONE, CODEC_ADPCM, CODEC_DEFLATE,
-                   CODEC_DEFLATE_FIXED };
+                   CODEC_DEFLATE_FIXED,
+                   REQ_FLAG_DC_REMOVE, REQ_FLAG_NOISE_BLANKER };

@@ -35,7 +35,7 @@ func main() {
 		}
 		defer c.Close()
 
-		err = c.Request(100600000, 2400000, 200000, rtlstream.ModeIQ)
+		err = c.Request(100600000, 2400000, 200000, rtlstream.ModeIQ, rtlstream.CodecNone)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "IQ request: %v\n", err)
 			return
@@ -74,7 +74,7 @@ func main() {
 				maxRMS = rms
 			}
 			if i < 5 || i%50 == 49 {
-			fmt.Printf("IQ #%d: freq=%d rate=%d seq=%d DC=(%.0f,%.0f) RMS=%.0f maxRMS=%.0f\n",
+				fmt.Printf("IQ #%d: freq=%d rate=%d seq=%d DC=(%.0f,%.0f) RMS=%.0f maxRMS=%.0f\n",
 					i, hdr.Freq, hdr.Rate, hdr.Seq,
 					meanI, meanQ, rms, maxRMS)
 			}
@@ -91,7 +91,7 @@ func main() {
 			}
 			defer c.Close()
 
-			err = c.Request(100600000, 2400000, 200000, rtlstream.ModeFFT)
+			err = c.Request(100600000, 2400000, 200000, rtlstream.ModeFFT, rtlstream.CodecNone)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "FFT request: %v\n", err)
 				return
@@ -117,7 +117,7 @@ func main() {
 
 				if i == 0 {
 					fmt.Printf("FFT: %d bins, %d Hz/line (capture_rate=%d)\n",
-					hdr.Bins, 2400000/uint64(hdr.Bins), 2400000)
+						hdr.Bins, 2400000/uint64(hdr.Bins), 2400000)
 				}
 
 				p := make([]float64, hdr.Bins)

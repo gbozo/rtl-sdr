@@ -252,27 +252,45 @@ static void *client_handler(void *arg)
 {
 	struct rtlsdr_client *cl = (struct rtlsdr_client *)arg;
 	struct rtlsdr_server *srv = (struct rtlsdr_server *)cl->ctx;
-	unsigned char req_buf[RTLSTREAM_REQ_SIZE];
+	unsigned char req_buf[RTLSTREAM_REQ_SIZE_EXT];
 	struct rtlsdr_stream_req req;
 	int idx = (int)(cl - srv->clients);
+	uint8_t dc_remove = 0, noise_blanker = 0, nb_threshold = 100;
+	int n;
 
-	if (recv(cl->fd, req_buf, RTLSTREAM_REQ_SIZE, MSG_WAITALL) !=
-	    RTLSTREAM_REQ_SIZE)
+	n = recv(cl->fd, req_buf, RTLSTREAM_REQ_SIZE, MSG_WAITALL);
+	if (n != RTLSTREAM_REQ_SIZE)
 		goto done;
 
 	rtlsdr_stream_decode_req(&req, req_buf);
 	if (req.magic != RTLSTREAM_MAGIC_REQ)
 		goto done;
 
-	cl->freq      = req.freq;
-	cl->rate      = req.rate;
-	cl->bandwidth = req.bandwidth;
-	cl->mode      = req.mode;
-	cl->codec     = req.codec;
+	/* Try to read extended fields (dc_remove flags + nb_threshold) */
+	n = recv(cl->fd, req_buf + RTLSTREAM_REQ_SIZE, 2, MSG_DONTWAIT);
+	if (n == 2) {
+		dc_remove = req_buf[RTLSTREAM_REQ_SIZE] &
+			    RTLSTREAM_REQ_FLAG_DC_REMOVE ? 1 : 0;
+		noise_blanker = req_buf[RTLSTREAM_REQ_SIZE] &
+				RTLSTREAM_REQ_FLAG_NOISE_BLANKER ? 1 : 0;
+		if (req_buf[RTLSTREAM_REQ_SIZE + 1] != 0)
+			nb_threshold = req_buf[RTLSTREAM_REQ_SIZE + 1];
+	}
 
-	fprintf(stderr, "client %d: freq=%lu rate=%lu bw=%lu mode=%d\n",
+	cl->freq         = req.freq;
+	cl->rate         = req.rate;
+	cl->bandwidth    = req.bandwidth;
+	cl->mode         = req.mode;
+	cl->codec        = req.codec;
+	cl->dc_remove    = dc_remove;
+	cl->noise_blanker = noise_blanker;
+	cl->nb_threshold = nb_threshold;
+
+	fprintf(stderr, "client %d: freq=%lu rate=%lu bw=%lu mode=%d"
+		" dc=%u nb=%u nb_thr=%u\n",
 		idx, (unsigned long)req.freq, (unsigned long)req.rate,
-		(unsigned long)req.bandwidth, req.mode);
+		(unsigned long)req.bandwidth, req.mode,
+		dc_remove, noise_blanker, nb_threshold);
 
 	if (cl->mode == RTLSTREAM_MODE_FFT) {
 		fft_client_handler(cl);
@@ -295,6 +313,9 @@ static void *client_handler(void *arg)
 			fprintf(stderr, "client %d: DSP create failed\n", idx);
 			goto done;
 		}
+		rtlsdr_dsp_set_dc_remove(dsp, dc_remove);
+		rtlsdr_dsp_set_noise_blanker(dsp, noise_blanker,
+					     nb_threshold / 10.0f);
 		cl->dsp = dsp;
 		cl->read_pos = rtlsdr_ring_write_pos(srv->ring);
 

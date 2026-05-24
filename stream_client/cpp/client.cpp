@@ -110,6 +110,25 @@ void StreamClient::request(uint64_t freq, uint64_t rate,
 	sendAll(buf, 30);
 }
 
+void StreamClient::requestExt(uint64_t freq, uint64_t rate,
+                              uint64_t bandwidth, uint8_t mode,
+                              uint8_t codec,
+                              uint8_t dc_remove, uint8_t noise_blanker,
+                              uint8_t nb_threshold)
+{
+	uint8_t buf[32];
+	put32(buf, RTLSTREAM_MAGIC_REQ);
+	put64(buf + 4,  freq);
+	put64(buf + 12, rate);
+	put64(buf + 20, bandwidth);
+	buf[28] = mode;
+	buf[29] = codec;
+	buf[30] = (dc_remove ? RTLSTREAM_REQ_FLAG_DC_REMOVE : 0) |
+	          (noise_blanker ? RTLSTREAM_REQ_FLAG_NOISE_BLANKER : 0);
+	buf[31] = nb_threshold;
+	sendAll(buf, 32);
+}
+
 iq_hdr StreamClient::readIQ(std::vector<int16_t> &samples)
 {
 	uint8_t hbuf[32];

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"os"
 )
 
 const (
@@ -67,6 +66,26 @@ func (c *Client) Request(freq, rate, bandwidth uint64, mode, codec uint8) error 
 	binary.BigEndian.PutUint64(buf[20:28], bandwidth)
 	buf[28] = mode
 	buf[29] = codec
+	_, err := c.conn.Write(buf)
+	return err
+}
+
+func (c *Client) RequestExt(freq, rate, bandwidth uint64, mode, codec uint8,
+	dcRemove, noiseBlanker uint8, nbThreshold uint8) error {
+	buf := make([]byte, 32)
+	binary.BigEndian.PutUint32(buf[0:4], MagicReq)
+	binary.BigEndian.PutUint64(buf[4:12], freq)
+	binary.BigEndian.PutUint64(buf[12:20], rate)
+	binary.BigEndian.PutUint64(buf[20:28], bandwidth)
+	buf[28] = mode
+	buf[29] = codec
+	if dcRemove != 0 {
+		buf[30] |= 1 << 0
+	}
+	if noiseBlanker != 0 {
+		buf[30] |= 1 << 1
+	}
+	buf[31] = nbThreshold
 	_, err := c.conn.Write(buf)
 	return err
 }

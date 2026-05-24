@@ -17,6 +17,9 @@
 #define RTLSTREAM_CODEC_DEFLATE_FIXED 3
 
 #define RTLSTREAM_REQ_SIZE      30
+#define RTLSTREAM_REQ_SIZE_EXT  32
+#define RTLSTREAM_REQ_FLAG_DC_REMOVE     (1<<0)
+#define RTLSTREAM_REQ_FLAG_NOISE_BLANKER (1<<1)
 #define RTLSTREAM_IQ_HDR_SIZE   32
 #define RTLSTREAM_FFT_HDR_SIZE  36
 
@@ -55,6 +58,11 @@ void rtlsdr_stream_close(rtlsdr_stream_ctx *ctx);
 int rtlsdr_stream_request(rtlsdr_stream_ctx *ctx,
 	uint64_t freq, uint64_t rate, uint64_t bandwidth,
 	uint8_t mode, uint8_t codec);
+
+int rtlsdr_stream_request_ext(rtlsdr_stream_ctx *ctx,
+	uint64_t freq, uint64_t rate, uint64_t bandwidth,
+	uint8_t mode, uint8_t codec,
+	uint8_t dc_remove, uint8_t noise_blanker, uint8_t nb_threshold);
 
 int rtlsdr_stream_read_iq(rtlsdr_stream_ctx *ctx,
 	struct rtlsdr_stream_iq_hdr *hdr, int16_t *samples, int max_samples);
