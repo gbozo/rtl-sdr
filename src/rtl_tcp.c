@@ -53,6 +53,7 @@
 
 #include "rtl-sdr.h"
 #include "convenience/convenience.h"
+#include "rtl_tcp_http.h"
 
 #ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
@@ -64,6 +65,10 @@ typedef int socklen_t;
 #define SOCKADDR struct sockaddr
 #define SOCKET int
 #define SOCKET_ERROR -1
+#define SOCKET_INVALID (-1)
+#endif
+#ifdef _WIN32
+#define SOCKET_INVALID INVALID_SOCKET
 #endif
 
 /* ======================================================================
@@ -71,6 +76,8 @@ typedef int socklen_t;
  * ====================================================================== */
 
 #define DEFAULT_PORT_STR        "1234"
+#define DEFAULT_RO_PORT_STR     "1235"
+#define DEFAULT_HTTP_PORT_STR   "8090"
 #define DEFAULT_SAMPLE_RATE_HZ  2048000
 #define DEFAULT_MAX_NUM_BUFFERS 500
 #define DEFAULT_MAX_CLIENTS     8
@@ -166,6 +173,7 @@ struct client_state {
 	uint32_t      read_off;       /* byte offset within read_pos slot */
 	atomic_int    active;         /* 1 = connection alive, 0 = dead */
 	int           state;          /* enum client_slot_state, guarded by clients_mutex */
+	int           read_only;      /* 1 = stream-only port, ignore commands */
 	int           overflows;      /* dropped buffers counter */
 	pthread_t     send_thread;
 	pthread_t     cmd_thread;
@@ -183,6 +191,12 @@ static int client_count = 0;
 static rtlsdr_dev_t *dev = NULL;
 static int enable_biastee = 0;
 static volatile int do_exit = 0;
+static pthread_mutex_t dev_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int gain_mode_state = 0; /* 0 = auto, 1 = manual */
+static int bias_tee_state = 0;  /* 0 = off, 1 = on */
+static int control_port_state = 1234;
+static int readonly_port_state = 1235;
+static int http_port_state = 8090;
 
 static pthread_cond_t data_cond;
 static pthread_mutex_t data_mutex;
@@ -529,6 +543,27 @@ static void *client_cmd_worker(void *arg)
 	int r;
 	uint32_t tmp;
 
+	if (cl->read_only) {
+		char discard[256];
+		while (!do_exit && atomic_load(&cl->active)) {
+			FD_ZERO(&readfds);
+			FD_SET(cl->sock, &readfds);
+			tv.tv_sec = 1;
+			tv.tv_usec = 0;
+			r = select(cl->sock + 1, &readfds, NULL, NULL, &tv);
+			if (do_exit || !atomic_load(&cl->active))
+				break;
+			if (r > 0) {
+				received = recv(cl->sock, discard, sizeof(discard), 0);
+				if (received <= 0) {
+					atomic_store(&cl->active, 0);
+					break;
+				}
+			}
+		}
+		return NULL;
+	}
+
 	while (!do_exit && atomic_load(&cl->active)) {
 		left = sizeof(cmd);
 		while (left > 0) {
@@ -553,6 +588,7 @@ static void *client_cmd_worker(void *arg)
 			}
 		}
 
+		pthread_mutex_lock(&dev_mutex);
 		switch (cmd.cmd) {
 		case 0x01:
 			printf("set freq %u\n", ntohl(cmd.param));
@@ -562,10 +598,13 @@ static void *client_cmd_worker(void *arg)
 			printf("set sample rate %u\n", ntohl(cmd.param));
 			rtlsdr_set_sample_rate(dev, ntohl(cmd.param));
 			break;
-		case 0x03:
-			printf("set gain mode %u\n", ntohl(cmd.param));
-			rtlsdr_set_tuner_gain_mode(dev, ntohl(cmd.param));
+		case 0x03: {
+			unsigned int mode = ntohl(cmd.param);
+			printf("set gain mode %u\n", mode);
+			if (rtlsdr_set_tuner_gain_mode(dev, (int)mode) == 0)
+				gain_mode_state = mode ? 1 : 0;
 			break;
+		}
 		case 0x04:
 			printf("set gain %u\n", ntohl(cmd.param));
 			rtlsdr_set_tuner_gain(dev, ntohl(cmd.param));
@@ -607,13 +646,17 @@ static void *client_cmd_worker(void *arg)
 			printf("set tuner gain by index %u\n", ntohl(cmd.param));
 			set_gain_by_index(dev, ntohl(cmd.param));
 			break;
-		case 0x0e:
-			printf("set bias tee %u\n", ntohl(cmd.param));
-			rtlsdr_set_bias_tee(dev, (int)ntohl(cmd.param));
+		case 0x0e: {
+			unsigned int on = ntohl(cmd.param);
+			printf("set bias tee %u\n", on);
+			if (rtlsdr_set_bias_tee(dev, (int)on) == 0)
+				bias_tee_state = on ? 1 : 0;
 			break;
+		}
 		default:
 			break;
 		}
+		pthread_mutex_unlock(&dev_mutex);
 		cmd.cmd = 0xff;
 	}
 
@@ -622,10 +665,151 @@ cmd_exit:
 }
 
 /* ======================================================================
+ * HTTP JSON API callbacks
+ * ====================================================================== */
+
+static void http_get_settings(void *ctx, struct rtl_tcp_settings *s,
+			      int *gains, int max_gains, int *gain_count,
+			      int *tuner_type)
+{
+	int count;
+	int i;
+	int active_clients = 0;
+	int tmp[64];
+
+	(void)ctx;
+	pthread_mutex_lock(&dev_mutex);
+	s->frequency = rtlsdr_get_center_freq(dev);
+	s->sample_rate = rtlsdr_get_sample_rate(dev);
+	s->gain = rtlsdr_get_tuner_gain(dev);
+	s->gain_mode = gain_mode_state;
+	s->direct_sampling = rtlsdr_get_direct_sampling(dev);
+	s->ppm = rtlsdr_get_freq_correction(dev);
+	s->bias_tee = bias_tee_state;
+	*tuner_type = (int)rtlsdr_get_tuner_type(dev);
+	pthread_mutex_lock(&clients_mutex);
+	for (i = 0; i < max_clients; i++) {
+		if (clients[i].state == CLIENT_ACTIVE &&
+		    atomic_load(&clients[i].active))
+			active_clients++;
+	}
+	s->clients = active_clients;
+	s->max_clients = max_clients;
+	s->control_port = control_port_state;
+	s->readonly_port = readonly_port_state;
+	s->http_port = http_port_state;
+	pthread_mutex_unlock(&clients_mutex);
+
+	count = rtlsdr_get_tuner_gains(dev, NULL);
+	if (count < 0)
+		count = 0;
+	if (count > (int)(sizeof(tmp) / sizeof(tmp[0])))
+		count = (int)(sizeof(tmp) / sizeof(tmp[0]));
+	if (count > 0)
+		count = rtlsdr_get_tuner_gains(dev, tmp);
+	else
+		count = 0;
+	if (count < 0)
+		count = 0;
+	if (count > max_gains)
+		count = max_gains;
+	for (i = 0; i < count; i++)
+		gains[i] = tmp[i];
+	*gain_count = count;
+	pthread_mutex_unlock(&dev_mutex);
+}
+
+static int http_set_frequency(void *ctx, uint32_t frequency)
+{
+	int r;
+	(void)ctx;
+	pthread_mutex_lock(&dev_mutex);
+	r = rtlsdr_set_center_freq(dev, frequency);
+	pthread_mutex_unlock(&dev_mutex);
+	return r == -2 ? 0 : r;
+}
+
+static int http_set_sample_rate(void *ctx, uint32_t sample_rate)
+{
+	int r;
+	(void)ctx;
+	pthread_mutex_lock(&dev_mutex);
+	r = rtlsdr_set_sample_rate(dev, sample_rate);
+	pthread_mutex_unlock(&dev_mutex);
+	return r;
+}
+
+static int http_set_gain(void *ctx, int gain)
+{
+	int r;
+	(void)ctx;
+	pthread_mutex_lock(&dev_mutex);
+	r = rtlsdr_set_tuner_gain(dev, gain);
+	pthread_mutex_unlock(&dev_mutex);
+	return r;
+}
+
+static int http_set_gain_mode(void *ctx, int manual)
+{
+	int r;
+	(void)ctx;
+	pthread_mutex_lock(&dev_mutex);
+	r = rtlsdr_set_tuner_gain_mode(dev, manual);
+	if (r == 0)
+		gain_mode_state = manual ? 1 : 0;
+	pthread_mutex_unlock(&dev_mutex);
+	return r;
+}
+
+static int http_set_direct_sampling(void *ctx, int mode)
+{
+	int r;
+	(void)ctx;
+	pthread_mutex_lock(&dev_mutex);
+	r = rtlsdr_set_direct_sampling(dev, mode);
+	pthread_mutex_unlock(&dev_mutex);
+	return r;
+}
+
+static int http_set_ppm(void *ctx, int ppm)
+{
+	int r;
+	(void)ctx;
+	pthread_mutex_lock(&dev_mutex);
+	r = rtlsdr_set_freq_correction(dev, ppm);
+	pthread_mutex_unlock(&dev_mutex);
+	return r == -2 ? 0 : r;
+}
+
+static int http_set_bias_tee(void *ctx, int on)
+{
+	int r;
+	(void)ctx;
+	pthread_mutex_lock(&dev_mutex);
+	r = rtlsdr_set_bias_tee(dev, on ? 1 : 0);
+	if (r == 0)
+		bias_tee_state = on ? 1 : 0;
+	pthread_mutex_unlock(&dev_mutex);
+	return r;
+}
+
+static const struct rtl_tcp_http_ops http_ops = {
+	NULL,
+	http_get_settings,
+	http_set_frequency,
+	http_set_sample_rate,
+	http_set_gain,
+	http_set_gain_mode,
+	http_set_direct_sampling,
+	http_set_ppm,
+	http_set_bias_tee
+};
+
+/* ======================================================================
  * Client connection/disconnection
  * ====================================================================== */
 
-static int add_client(SOCKET sock)
+static int add_client(SOCKET sock, int read_only)
 {
 	int i;
 	int r;
@@ -682,6 +866,7 @@ static int add_client(SOCKET sock)
 	clients[i].sock = sock;
 	atomic_store(&clients[i].active, 1);
 	clients[i].state = CLIENT_ACTIVE;
+	clients[i].read_only = read_only;
 	clients[i].overflows = 0;
 	/* Start reading from current write position (no backfill) */
 	clients[i].read_pos = atomic_load_explicit(&ring.write_pos, memory_order_acquire);
@@ -719,7 +904,8 @@ static int add_client(SOCKET sock)
 		return -1;
 	}
 
-	printf("client %d connected (total: %d)\n", i, total);
+	printf("client %d connected%s (total: %d)\n", i,
+	       read_only ? " [read-only]" : "", total);
 	return i;
 }
 
@@ -822,6 +1008,8 @@ void usage(void)
 	printf("rtl_tcp, an I/Q spectrum server for RTL2832 based DVB-T receivers\n\n");
 	printf("Usage:\t[-a listen address]\n");
 	printf("\t[-p listen port (default: %s)]\n", DEFAULT_PORT_STR);
+	printf("\t[-r read-only IQ stream port, commands ignored (default: %s, 0 disables)]\n",
+	       DEFAULT_RO_PORT_STR);
 	printf("\t[-f frequency to tune to [Hz]]\n");
 	printf("\t[-g gain (default: 0 for auto)]\n");
 	printf("\t[-s samplerate in Hz (default: %d Hz)]\n", DEFAULT_SAMPLE_RATE_HZ);
@@ -835,6 +1023,8 @@ void usage(void)
 	printf("\t[-T enable bias-T on GPIO PIN 0 (works for rtl-sdr.com v3 dongles)]\n");
 	printf("\t[-D enable direct sampling (default: off)]\n");
 	printf("\t[-c max clients (default: %d)]\n", DEFAULT_MAX_CLIENTS);
+	printf("\t[-w HTTP control port (default: %s, 0 disables)]\n",
+	       DEFAULT_HTTP_PORT_STR);
 	exit(1);
 }
 
@@ -847,6 +1037,9 @@ int main(int argc, char **argv)
 	int r, opt, i;
 	char *addr = "127.0.0.1";
 	const char *port = DEFAULT_PORT_STR;
+	const char *ro_port = DEFAULT_RO_PORT_STR;
+	const char *web_port = DEFAULT_HTTP_PORT_STR;
+	struct rtl_tcp_http_server *http_server = NULL;
 	uint32_t frequency = 100000000, samp_rate = DEFAULT_SAMPLE_RATE_HZ;
 	struct sockaddr_storage local, remote;
 	struct addrinfo *ai;
@@ -868,6 +1061,8 @@ int main(int argc, char **argv)
 	int direct_sampling = 0;
 	struct timeval tv = {1, 0};
 	SOCKET listensocket = 0;
+	SOCKET ro_listensocket = SOCKET_INVALID;
+	int ro_enabled = 0;
 	socklen_t rlen;
 	fd_set readfds;
 	pthread_t reaper_tid;
@@ -887,7 +1082,7 @@ int main(int argc, char **argv)
 		clients[i].state = CLIENT_FREE;
 	}
 
-	while ((opt = getopt(argc, argv, "a:p:f:g:s:b:L:n:d:P:TDc:")) != -1) {
+	while ((opt = getopt(argc, argv, "a:p:r:f:g:s:b:L:n:d:P:TDc:w:")) != -1) {
 		switch (opt) {
 		case 'd':
 			dev_index = verbose_device_search(optarg);
@@ -907,6 +1102,9 @@ int main(int argc, char **argv)
 			break;
 		case 'p':
 			port = strdup(optarg);
+			break;
+		case 'r':
+			ro_port = strdup(optarg);
 			break;
 		case 'b': {
 			int v = atoi(optarg);
@@ -944,6 +1142,9 @@ int main(int argc, char **argv)
 			if (max_clients < 1) max_clients = 1;
 			if (max_clients > DEFAULT_MAX_CLIENTS) max_clients = DEFAULT_MAX_CLIENTS;
 			break;
+		case 'w':
+			web_port = strdup(optarg);
+			break;
 		default:
 			usage();
 			break;
@@ -952,6 +1153,12 @@ int main(int argc, char **argv)
 
 	if (argc < optind)
 		usage();
+
+	control_port_state = atoi(port);
+	readonly_port_state = (ro_port && strcmp(ro_port, "0") != 0) ?
+		atoi(ro_port) : 0;
+	http_port_state = (web_port && strcmp(web_port, "0") != 0) ?
+		atoi(web_port) : 0;
 
 	if (!dev_given) {
 		dev_index = verbose_device_search("0");
@@ -1004,11 +1211,13 @@ int main(int argc, char **argv)
 		r = rtlsdr_set_tuner_gain_mode(dev, 0);
 		if (r < 0)
 			fprintf(stderr, "WARNING: Failed to enable automatic gain.\n");
+		gain_mode_state = 0;
 	} else {
 		/* Enable manual gain */
 		r = rtlsdr_set_tuner_gain_mode(dev, 1);
 		if (r < 0)
 			fprintf(stderr, "WARNING: Failed to enable manual gain.\n");
+		gain_mode_state = 1;
 
 		/* Set the tuner gain */
 		r = rtlsdr_set_tuner_gain(dev, gain);
@@ -1019,6 +1228,7 @@ int main(int argc, char **argv)
 	}
 
 	rtlsdr_set_bias_tee(dev, enable_biastee);
+	bias_tee_state = enable_biastee ? 1 : 0;
 	if (enable_biastee)
 		fprintf(stderr, "activated bias-T on GPIO PIN 0\n");
 
@@ -1102,6 +1312,56 @@ int main(int argc, char **argv)
 	       "rtl_tcp parameters (frequency, gain, ...).\n",
 	       hostinfo, portinfo);
 
+	if (ro_port && strcmp(ro_port, "0") != 0) {
+		ro_listensocket = SOCKET_INVALID;
+		if ((aiErr = getaddrinfo(addr, ro_port, &hints, &aiHead)) != 0) {
+			fprintf(stderr, "WARNING: read-only IQ port %s ERROR - %s.\n",
+				ro_port, gai_strerror(aiErr));
+		} else {
+			for (ai = aiHead; ai != NULL; ai = ai->ai_next) {
+				ro_listensocket = socket(ai->ai_family, ai->ai_socktype,
+							 ai->ai_protocol);
+				if (ro_listensocket == SOCKET_INVALID)
+					continue;
+				r = 1;
+				setsockopt(ro_listensocket, SOL_SOCKET, SO_REUSEADDR,
+					   (char *)&r, sizeof(int));
+				if (bind(ro_listensocket, ai->ai_addr, ai->ai_addrlen) == 0)
+					break;
+				closesocket(ro_listensocket);
+				ro_listensocket = SOCKET_INVALID;
+			}
+			freeaddrinfo(aiHead);
+		}
+		if (ro_listensocket != SOCKET_INVALID) {
+#ifdef _WIN32
+			{
+				u_long ro_blockmode = 1;
+				ioctlsocket(ro_listensocket, FIONBIO, &ro_blockmode);
+			}
+#else
+			r = fcntl(ro_listensocket, F_GETFL, 0);
+			r = fcntl(ro_listensocket, F_SETFL, r | O_NONBLOCK);
+#endif
+			listen(ro_listensocket, max_clients);
+			ro_enabled = 1;
+			printf("rtl_tcp: read-only IQ stream on %s:%s (commands ignored)\n",
+			       addr, ro_port);
+		} else {
+			fprintf(stderr, "WARNING: failed to bind read-only IQ port %s:%s: %s\n",
+				addr, ro_port, strerror(errno));
+		}
+	}
+
+	if (web_port && strcmp(web_port, "0") != 0) {
+		char http_err[256];
+		http_server = rtl_tcp_http_start(addr, web_port, &http_ops,
+						&do_exit, http_err, sizeof(http_err));
+		if (!http_server)
+			fprintf(stderr, "WARNING: failed to start web control on %s:%s: %s\n",
+				addr, web_port, http_err);
+	}
+
 	/* Start the reaper thread for cleaning up dead clients */
 	pthread_create(&reaper_tid, NULL, reaper_thread, NULL);
 
@@ -1114,33 +1374,57 @@ int main(int argc, char **argv)
 	/* Accept loop: continuously accept new clients */
 	while (!do_exit) {
 		SOCKET client_sock;
+		SOCKET maxfd = listensocket;
 		FD_ZERO(&readfds);
 		FD_SET(listensocket, &readfds);
+		if (ro_enabled) {
+			FD_SET(ro_listensocket, &readfds);
+			if (ro_listensocket > maxfd)
+				maxfd = ro_listensocket;
+		}
 		tv.tv_sec = 1;
 		tv.tv_usec = 0;
 
-		r = select(listensocket + 1, &readfds, NULL, NULL, &tv);
+		r = select((int)maxfd + 1, &readfds, NULL, NULL, &tv);
 		if (do_exit)
 			break;
 		if (r <= 0)
 			continue;
 
-		rlen = sizeof(remote);
-		client_sock = accept(listensocket, (struct sockaddr *)&remote, &rlen);
-		if (client_sock == SOCKET_ERROR)
-			continue;
+		if (FD_ISSET(listensocket, &readfds)) {
+			rlen = sizeof(remote);
+			client_sock = accept(listensocket, (struct sockaddr *)&remote, &rlen);
+			if (client_sock != SOCKET_ERROR && client_sock != SOCKET_INVALID) {
+				getnameinfo((struct sockaddr *)&remote, rlen,
+					    remhostinfo, NI_MAXHOST,
+					    remportinfo, NI_MAXSERV, NI_NUMERICSERV);
+				printf("client connecting: %s:%s\n", remhostinfo, remportinfo);
+				add_client(client_sock, 0);
+			}
+		}
 
-		getnameinfo((struct sockaddr *)&remote, rlen,
-			    remhostinfo, NI_MAXHOST,
-			    remportinfo, NI_MAXSERV, NI_NUMERICSERV);
-		printf("client connecting: %s:%s\n", remhostinfo, remportinfo);
-
-		add_client(client_sock);
+		if (ro_enabled && FD_ISSET(ro_listensocket, &readfds)) {
+			rlen = sizeof(remote);
+			client_sock = accept(ro_listensocket, (struct sockaddr *)&remote, &rlen);
+			if (client_sock != SOCKET_ERROR && client_sock != SOCKET_INVALID) {
+				getnameinfo((struct sockaddr *)&remote, rlen,
+					    remhostinfo, NI_MAXHOST,
+					    remportinfo, NI_MAXSERV, NI_NUMERICSERV);
+				printf("client connecting (read-only): %s:%s\n",
+				       remhostinfo, remportinfo);
+				add_client(client_sock, 1);
+			}
+		}
 	}
 
 	/* Shutdown: cancel async reading */
 	rtlsdr_cancel_async(dev);
 	pthread_join(async_thread, NULL);
+
+	if (http_server) {
+		rtl_tcp_http_stop(http_server);
+		http_server = NULL;
+	}
 
 	/* Disconnect all clients */
 	for (i = 0; i < max_clients; i++) {
@@ -1156,6 +1440,8 @@ int main(int argc, char **argv)
 
 	ring_destroy(&ring);
 	rtlsdr_close(dev);
+	if (ro_enabled)
+		closesocket(ro_listensocket);
 	closesocket(listensocket);
 
 #ifdef _WIN32

@@ -23,6 +23,12 @@ own scripts all connected to the same receiver.
 
 **One dongle. Up to 8 clients. All listening at once.**
 
+![rtl_tcp control page](docs/rtl_tcp_control.png)
+
+*Built-in `rtl_tcp` control page — live frequency, sample-rate presets, gain,
+direct sampling, PPM, bias-T, IQ client count, and port status, backed by the
+JSON/SSE/WebSocket API.*
+
 ```text
                          ┌──────────────────────────────────────┐
                          │             rtl_tcp                  │
@@ -46,6 +52,11 @@ own scripts all connected to the same receiver.
 
 - **Up to 8 concurrent clients** (`-c`, default `8`) — each gets the full
   RTL0 header and its own independent TCP stream.
+- **Two IQ ports** — control port on `1234` (`-p`) accepts the standard
+  rtl_tcp command protocol; read-only stream port on `1235` (`-r`) streams the
+  same I/Q data but ignores all client commands. Both ports share the same
+  client limit, ring buffer, and tuner state. Set `-r 0` to disable the
+  read-only port.
 - **One USB reader, many independent senders** — the USB callback publishes
   data into a shared ring buffer once; each client has its own sender thread
   and read cursor, so a slow client does not stall the others.
@@ -61,6 +72,11 @@ own scripts all connected to the same receiver.
 - **Direct sampling support** — start the server with `-D` for direct
   sampling (Q branch / input 2), and clients can also switch direct sampling
   at runtime with the standard rtl_tcp command `0x09`.
+- **JSON control API + built-in web UI** — control frequency, sample rate,
+  gain/gain mode, direct sampling, PPM correction, and bias-T over HTTP,
+  either from the bundled web page or from scripts/Python on a remote PC.
+  Live changes are pushed to the page over Server-Sent Events (`/api/events`);
+  a WebSocket endpoint (`/api/ws`) is also available for bidirectional control.
 - **Thread-safe client lifecycle** — disconnected clients are reaped
   promptly, sockets and threads are joined/closed, and slots are reclaimed
   instead of leaking until the client limit is exhausted.
@@ -79,7 +95,8 @@ own scripts all connected to the same receiver.
 | Option | Meaning | Default |
 |--------|---------|---------|
 | `-a <addr>` | Listen address | `127.0.0.1` |
-| `-p <port>` | Listen port | `1234` |
+| `-p <port>` | Control + IQ listen port | `1234` |
+| `-r <port>` | Read-only IQ stream port; commands ignored; `0` disables | `1235` |
 | `-f <Hz>` | Center frequency to tune to | `100000000` |
 | `-g <dB>` | Tuner gain; `0` = automatic gain | `0` |
 | `-s <Hz>` | Sample rate | `2048000` |
@@ -91,6 +108,7 @@ own scripts all connected to the same receiver.
 | `-L <bytes>` | USB transfer buffer length; multiple of 512, max 262144 | `65536` |
 | `-n <slots>` | Ring buffer slots; rounded up to a power of two | `512` |
 | `-c <clients>` | Maximum concurrent clients (1–8) | `8` |
+| `-w <port>` | HTTP JSON/web control port; `0` disables | `8090` |
 
 Example command matching the recommended production configuration:
 
@@ -98,10 +116,261 @@ Example command matching the recommended production configuration:
 rtl_tcp -L 262144 -a 0.0.0.0 -p 1234 -b32 -n 1000 -g 0 -d 0 -P 999 -c 8 -D 2
 ```
 
+Clients connecting to the read-only port (`-r`, default `1235`) receive the
+same RTL0 header and I/Q stream, but anything they send back is discarded:
+frequency, gain, direct sampling, bias-T, and all other commands are ignored.
+This is useful for giving display-only consumers a stream without allowing
+them to retune the shared dongle.
+
 Direct sampling is enabled with `-D` at startup. On the wire, the standard
 rtl_tcp command byte `0x09` (`set direct sampling`) lets a client switch
 between tuner mode, I-ADC, and Q-ADC at runtime; as with all tuner commands,
 this affects the shared dongle for all connected clients.
+
+### JSON control API and built-in web UI
+
+`rtl_tcp` also starts a lightweight HTTP server on port `8090` by default
+(same listen address as `-a`; use `-w 0` to disable it). Open:
+
+```text
+http://<server-ip>:8090/
+```
+
+for the mini control page with sliders/fields for frequency, sample rate,
+gain, direct sampling, PPM, and bias-T, plus the live connected I/Q client
+count. The sample-rate slider uses tick presets for common RTL-SDR rates from
+0.25 MSPS to 3.2 MSPS (recommended stable defaults: 1.024, 2.048, and 2.4
+MSPS) alongside a custom Hz field. Auto refresh is enabled by default and subscribes to the SSE stream
+so setting changes and I/Q client connect/disconnect events update the page
+live; it can be toggled off from the page.
+
+<details>
+<summary><strong>Full API definition — endpoints, methods, payloads and SSE</strong></summary>
+
+#### Base URL and conventions
+
+- Base URL: `http://<server-ip>:8090`
+- Request/response bodies are JSON (`Content-Type: application/json`), except
+  the HTML page and the SSE stream.
+- Methods supported: `GET`, `POST`, `PUT`, `OPTIONS`.
+- Successful JSON responses contain `"ok": true`; errors contain
+  `"ok": false` and an `"error"` string.
+- `POST` and `PUT` are interchangeable for updates.
+- CORS is enabled (`Access-Control-Allow-Origin: *`).
+
+#### Endpoints
+
+| Method | Endpoint | Request body | Response |
+|--------|----------|--------------|----------|
+| `GET` | `/` or `/index.html` | — | Built-in HTML control page |
+| `GET` | `/api/settings` | — | Full settings object |
+| `GET` | `/api/status` | — | Alias for `/api/settings` |
+| `GET` | `/api/<field>` | — | Single field object |
+| `GET` | `/api/ports` | — | Configured control, read-only IQ, and HTTP ports |
+| `POST` / `PUT` | `/api/settings` | Partial settings JSON object | Updated full settings object |
+| `POST` / `PUT` | `/api/<field>` | `{"value": ...}` or `{"<field>": ...}` | Updated full settings object |
+| `GET` | `/api/events` | — | `text/event-stream` SSE stream |
+| `GET` | `/api/ws` | WebSocket upgrade | Bidirectional settings JSON WebSocket |
+| `OPTIONS` | any path | — | `204 No Content` with CORS headers |
+
+#### Fields and JSON types
+
+| Field | Type | Units / values | Read | Write |
+|-------|------|----------------|------|-------|
+| `frequency` | integer | Hz, unsigned 32-bit | yes | yes |
+| `sample_rate` | integer | Hz, positive 32-bit | yes | yes |
+| `gain` | integer | Tenths of a dB (e.g. `297` = 29.7 dB) | yes | yes |
+| `gain_mode` | string | `"auto"` or `"manual"` (also accepts `0`/`1` or boolean) | yes | yes |
+| `direct_sampling` | integer | `0` = off/tuner, `1` = I-ADC input 1, `2` = Q-ADC input 2 | yes | yes |
+| `ppm` | integer | Frequency correction in ppm | yes | yes |
+| `bias_tee` | boolean | `true`/`false` (also accepts `0`/`1` or `"on"`/`"off"`) | yes | yes |
+| `clients` | integer | Currently connected rtl_tcp I/Q clients | yes | no |
+| `max_clients` | integer | Configured I/Q client limit | yes | no |
+| `control_port` | integer | Configured control + IQ port | yes | no |
+| `readonly_port` | integer | Configured read-only IQ port (`0` = disabled) | yes | no |
+| `http_port` | integer | Configured HTTP API port (`0` = disabled) | yes | no |
+| `tuner_type` | integer | `rtlsdr_tuner` enum value | yes | no |
+| `gains` | array of integers | Supported tuner gains in tenths of a dB | yes | no |
+
+#### `GET /api/settings`
+
+Response:
+
+```json
+{
+  "ok": true,
+  "frequency": 100000000,
+  "sample_rate": 2048000,
+  "gain": 0,
+  "gain_mode": "auto",
+  "direct_sampling": 2,
+  "ppm": 999,
+  "bias_tee": false,
+  "clients": 0,
+  "max_clients": 8,
+  "control_port": 1234,
+  "readonly_port": 1235,
+  "http_port": 8090,
+  "tuner_type": 5,
+  "gains": [0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197,
+            207, 229, 254, 280, 297, 328, 338, 364, 372, 386, 402,
+            421, 434, 439, 445, 480, 496]
+}
+```
+
+#### `GET /api/<field>`
+
+Examples:
+
+```bash
+curl http://192.168.1.50:8090/api/frequency
+# {"ok":true,"frequency":100000000}
+
+curl http://192.168.1.50:8090/api/bias_tee
+# {"ok":true,"bias_tee":false}
+
+curl http://192.168.1.50:8090/api/clients
+# {"ok":true,"clients":0,"max_clients":8}
+
+curl http://192.168.1.50:8090/api/gains
+# {"ok":true,"gains":[0,9,14,...]}
+```
+
+#### `POST` / `PUT /api/settings`
+
+Any subset of writable fields may be sent. Omitted fields stay unchanged.
+The response is the updated full settings object.
+
+```bash
+curl -X POST http://192.168.1.50:8090/api/settings \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "frequency": 7100000,
+        "sample_rate": 2048000,
+        "direct_sampling": 2,
+        "gain_mode": "manual",
+        "gain": 297,
+        "ppm": 999,
+        "bias_tee": true
+      }'
+```
+
+#### `POST` / `PUT /api/<field>`
+
+Accepts either `{"value": ...}` or `{"<field>": ...}`:
+
+```bash
+curl -X POST http://192.168.1.50:8090/api/bias_tee \
+  -H 'Content-Type: application/json' -d '{"value": true}'
+
+curl -X POST http://192.168.1.50:8090/api/frequency \
+  -H 'Content-Type: application/json' -d '{"frequency": 7100000}'
+
+curl -X PUT http://192.168.1.50:8090/api/direct_sampling \
+  -H 'Content-Type: application/json' -d '{"value": 0}'
+```
+
+#### `GET /api/events` (SSE)
+
+Returns `200 OK` with `Content-Type: text/event-stream` and keeps the
+connection open. Up to **16** concurrent SSE subscribers are supported; extra
+subscribers receive `503`.
+
+On connect the server sends an initial snapshot:
+
+```text
+retry: 2000
+event: settings
+data: {"ok":true,"frequency":100000000,...,"clients":0,"max_clients":8,...}
+
+```
+
+Every subsequent setting change or I/Q client connect/disconnect emits a new
+event:
+
+```text
+event: settings
+data: {"ok":true,"frequency":7100000,...,"clients":1,"max_clients":8,...}
+
+```
+
+The stream also sends a `: ping` comment every 15 seconds to keep the
+connection alive. Test with:
+
+```bash
+curl -N http://192.168.1.50:8090/api/events
+```
+
+#### WebSocket `/api/ws`
+
+Connect with a standard WebSocket upgrade. Up to **16** concurrent WebSocket
+clients are supported. On connect the server sends the current full settings
+JSON as a text frame. Clients may send JSON text frames containing any subset
+of writable settings (multiple fields at once — for example frequency,
+direct sampling, and bias-T together):
+
+```json
+{"frequency": 7100000, "bias_tee": true, "direct_sampling": 2}
+```
+
+Changes are applied and the updated full settings JSON is broadcast to all
+WebSocket clients and SSE subscribers. Invalid JSON/fields receive an error
+frame such as `{"ok":false,"error":"direct_sampling must be 0, 1, or 2"}`.
+The server sends WebSocket ping frames every 15 seconds and handles pong/close
+frames.
+
+```javascript
+const ws = new WebSocket("ws://192.168.1.50:8090/api/ws");
+ws.onmessage = e => console.log(JSON.parse(e.data));
+ws.onopen = () => ws.send(JSON.stringify({frequency: 7100000, bias_tee: true}));
+```
+
+#### Error responses
+
+| HTTP status | Meaning |
+|-------------|---------|
+| `400` | Malformed HTTP/JSON, invalid field type/value, or missing value |
+| `404` | Unknown path or endpoint |
+| `405` | Method not allowed |
+| `413` | Request body or `Content-Length` too large |
+| `500` | Device rejected a setting or internal JSON build failed |
+| `503` | Too many SSE subscribers |
+
+Example error:
+
+```json
+{"ok":false,"error":"direct_sampling must be 0, 1, or 2"}
+```
+
+</details>
+
+A tiny standard-library Python client is included in
+[`contrib/rtl_tcp_api.py`](contrib/rtl_tcp_api.py).
+
+<details>
+<summary><strong>Python example — set bias-T from a remote PC</strong></summary>
+
+```python
+from rtl_tcp_api import RtlTcpApi
+
+api = RtlTcpApi("192.168.1.50", port=8090)
+print(api.get_settings())
+print(api.set_bias_tee(True))        # enable bias-T
+print(api.set_frequency(7_100_000))  # tune to 7.1 MHz
+```
+
+Or directly from the command line:
+
+```bash
+python3 contrib/rtl_tcp_api.py 192.168.1.50 bias-tee on
+python3 contrib/rtl_tcp_api.py 192.168.1.50 bias-tee status
+```
+
+</details>
+
+> The HTTP server has no authentication and binds the `-a` address. Expose
+> port `8090` only on trusted networks or protect it with a firewall/reverse
+> proxy.
 
 ---
 
@@ -149,6 +418,8 @@ services:
       - /dev/bus/usb:/dev/bus/usb
     ports:
       - "1234:1234/tcp"
+      - "1235:1235/tcp"
+      - "8090:8090/tcp"
     command:
       - rtl_tcp
       - -L
@@ -193,9 +464,9 @@ echo 0 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb
 > trailing `2` after `-D` matches the production service unit and is ignored by
 > `rtl_tcp` as a positional argument.
 
-Then point any rtl_tcp client at `<server-ip>:1234`. Up to 8 clients can
-connect simultaneously; each client receives the standard RTL0 header and
-I/Q stream.
+Then point any rtl_tcp client at `<server-ip>:1234`, and open the control
+page/API at `http://<server-ip>:8090/`. Up to 8 clients can connect
+simultaneously; each client receives the standard RTL0 header and I/Q stream.
 
 ---
 
