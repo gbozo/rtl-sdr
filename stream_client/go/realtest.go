@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -35,14 +36,14 @@ func main() {
 		}
 		defer c.Close()
 
-		err = c.Request(100600000, 2400000, 200000, rtlstream.ModeIQ, rtlstream.CodecNone)
+		err = c.Request(100600000, 240000, 192000, rtlstream.ModeIQ)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "IQ request: %v\n", err)
 			return
 		}
 		fmt.Println("=== IQ client connected ===")
 
-		samples := make([]int16, 4096)
+		samples := make([]int16, rtlstream.MaxIQComponents)
 		var maxRMS float64
 
 		for i := 0; ; i++ {
@@ -53,9 +54,20 @@ func main() {
 			}
 
 			hdr, n, err := c.ReadIQ(samples)
+			var event *rtlstream.Event
+			if errors.As(err, &event) {
+				if event.Type == rtlstream.StreamEnd {
+					return
+				}
+				fmt.Printf("IQ frequency change: %d Hz\n", event.Freq)
+				continue
+			}
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "IQ read: %v\n", err)
 				return
+			}
+			if n == 0 {
+				continue
 			}
 
 			var meanI, meanQ, meanP float64
@@ -91,7 +103,7 @@ func main() {
 			}
 			defer c.Close()
 
-			err = c.Request(100600000, 2400000, 200000, rtlstream.ModeFFT, rtlstream.CodecNone)
+			err = c.Request(0, 0, 0, rtlstream.ModeFFT)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "FFT request: %v\n", err)
 				return
@@ -107,17 +119,22 @@ func main() {
 				}
 
 				hdr, power, err := c.ReadFFT(power)
+				var event *rtlstream.Event
+				if errors.As(err, &event) {
+					if event.Type == rtlstream.StreamEnd {
+						return
+					}
+					fmt.Printf("FFT frequency change: %d Hz\n", event.Freq)
+					continue
+				}
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "FFT read: %v\n", err)
 					return
 				}
-				if i == 0 {
-					fmt.Fprintf(os.Stderr, "FFT power slice: len=%d cap=%d\n", len(power), cap(power))
-				}
 
 				if i == 0 {
-					fmt.Printf("FFT: %d bins, %d Hz/line (capture_rate=%d)\n",
-						hdr.Bins, 2400000/uint64(hdr.Bins), 2400000)
+					fmt.Printf("FFT: %d bins, %d Hz/line\n",
+						hdr.Bins, hdr.Rate/uint64(hdr.Bins))
 				}
 
 				p := make([]float64, hdr.Bins)
@@ -131,20 +148,14 @@ func main() {
 				}
 				avg := s / float64(hdr.Bins)
 				sort.Float64s(p)
-				t5 := p[len(p)-5:]
+				start := len(p) - 5
+				if start < 0 {
+					start = 0
+				}
+				t5 := p[start:]
 				if i < 3 || i%25 == 24 {
-					// Find some large values
-					var largeVals []float32
-					for _, v := range power {
-						if v > 1000 {
-							largeVals = append(largeVals, v)
-						}
-						if len(largeVals) >= 5 {
-							break
-						}
-					}
-					fmt.Printf("FFT #%d: first4=%v last4=%v large=%v max=%.0f avg=%.0f top5=%v\n",
-						i, power[:4], power[len(power)-4:], largeVals, mx, avg, t5)
+					fmt.Printf("FFT #%d: max=%.0f avg=%.0f top5=%v\n",
+						i, mx, avg, t5)
 				}
 			}
 			fmt.Println("FFT done (200 frames)")

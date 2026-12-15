@@ -254,9 +254,9 @@ static int send_all(SOCKET sock, const void *buf, int len)
 
 static void rtlsdr_callback(unsigned char *buf, uint32_t len, void *ctx)
 {
+	(void)ctx;
 	unsigned char *dest;
 	uint32_t to_copy;
-	(void)ctx;
 
 	if (do_exit || len == 0)
 		return;
@@ -574,8 +574,8 @@ static void remove_client(int idx)
 
 static void *reaper_thread(void *arg)
 {
-	int i;
 	(void)arg;
+	int i;
 
 	while (!do_exit) {
 		/* Check every 2 seconds for dead clients */
@@ -660,7 +660,6 @@ int main(int argc, char **argv)
 	socklen_t rlen;
 	fd_set readfds;
 	pthread_t reaper_tid;
-	pthread_t async_thread;
 #ifdef _WIN32
 	u_long blockmode = 1;
 	WSADATA wsd;
@@ -877,6 +876,7 @@ int main(int argc, char **argv)
 	pthread_create(&reaper_tid, NULL, reaper_thread, NULL);
 
 	/* Start async USB reading in a separate thread so we can accept connections */
+	pthread_t async_thread;
 	pthread_create(&async_thread, NULL, async_reader_thread, (void *)(uintptr_t)buf_num);
 
 	/* Accept loop: continuously accept new clients */

@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5,11 +9,15 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netdb.h>
+#include <errno.h>
+#include <float.h>
 
 #include "client.h"
 
 struct rtlsdr_stream_ctx {
 	int fd;
+	int requested;
+	struct rtlsdr_stream_event event;
 };
 
 static int recv_all(int fd, void *buf, size_t len)
@@ -18,6 +26,8 @@ static int recv_all(int fd, void *buf, size_t len)
 	size_t left = len;
 	while (left > 0) {
 		ssize_t n = recv(fd, p, left, 0);
+		if (n < 0 && errno == EINTR)
+			continue;
 		if (n <= 0)
 			return -1;
 		p += n;
@@ -31,7 +41,14 @@ static int send_all(int fd, const void *buf, size_t len)
 	const unsigned char *p = (const unsigned char *)buf;
 	size_t left = len;
 	while (left > 0) {
-		ssize_t n = send(fd, p, left, 0);
+		ssize_t n;
+#ifdef MSG_NOSIGNAL
+		n = send(fd, p, left, MSG_NOSIGNAL);
+#else
+		n = send(fd, p, left, 0);
+#endif
+		if (n < 0 && errno == EINTR)
+			continue;
 		if (n <= 0)
 			return -1;
 		p += n;
@@ -70,30 +87,41 @@ static uint64_t get64(const unsigned char *buf)
 rtlsdr_stream_ctx *rtlsdr_stream_connect(const char *host, int port)
 {
 	rtlsdr_stream_ctx *ctx;
-	struct hostent *he;
-	struct sockaddr_in addr;
+	struct addrinfo hints, *addresses, *address;
+	char service[6];
 
-	he = gethostbyname(host);
-	if (!he)
+	if (!host || port < 1 || port > 65535)
+		return NULL;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	snprintf(service, sizeof(service), "%d", port);
+	if (getaddrinfo(host, service, &hints, &addresses) != 0)
 		return NULL;
 
 	ctx = (rtlsdr_stream_ctx *)calloc(1, sizeof(*ctx));
-	if (!ctx)
-		return NULL;
-
-	ctx->fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (ctx->fd < 0) {
-		free(ctx);
+	if (!ctx) {
+		freeaddrinfo(addresses);
 		return NULL;
 	}
-
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons((uint16_t)port);
-	memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
-
-	if (connect(ctx->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+	ctx->fd = -1;
+	for (address = addresses; address; address = address->ai_next) {
+		ctx->fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+		if (ctx->fd < 0)
+			continue;
+#ifdef SO_NOSIGPIPE
+		{
+			int enabled = 1;
+			setsockopt(ctx->fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+		}
+#endif
+		if (connect(ctx->fd, address->ai_addr, address->ai_addrlen) == 0)
+			break;
 		close(ctx->fd);
+		ctx->fd = -1;
+	}
+	freeaddrinfo(addresses);
+	if (ctx->fd < 0) {
 		free(ctx);
 		return NULL;
 	}
@@ -111,102 +139,136 @@ void rtlsdr_stream_close(rtlsdr_stream_ctx *ctx)
 }
 
 int rtlsdr_stream_request(rtlsdr_stream_ctx *ctx,
-	uint64_t freq, uint64_t rate, uint64_t bandwidth,
-	uint8_t mode, uint8_t codec)
+	uint64_t freq, uint64_t rate, uint64_t bandwidth, uint8_t mode)
 {
-	unsigned char buf[30];
+	unsigned char buf[29];
+	if (!ctx || ctx->fd < 0 || ctx->requested ||
+	    (mode != RTLSTREAM_MODE_IQ && mode != RTLSTREAM_MODE_FFT) ||
+	    (mode == RTLSTREAM_MODE_FFT && (freq || rate || bandwidth)))
+		return -1;
+	ctx->requested = 1;
 
 	put32(buf, RTLSTREAM_MAGIC_REQ);
 	put64(buf + 4,  freq);
 	put64(buf + 12, rate);
 	put64(buf + 20, bandwidth);
 	buf[28] = mode;
-	buf[29] = codec;
 
-	return send_all(ctx->fd, buf, 30) == 0 ? 0 : -1;
+	if (send_all(ctx->fd, buf, 29) == 0)
+		return 0;
+	close(ctx->fd);
+	ctx->fd = -1;
+	return -1;
 }
 
-int rtlsdr_stream_request_ext(rtlsdr_stream_ctx *ctx,
-	uint64_t freq, uint64_t rate, uint64_t bandwidth,
-	uint8_t mode, uint8_t codec,
-	uint8_t dc_remove, uint8_t noise_blanker, uint8_t nb_threshold)
+static int fail(rtlsdr_stream_ctx *ctx)
 {
-	unsigned char buf[32];
+	if (ctx->fd >= 0)
+		close(ctx->fd);
+	ctx->fd = -1;
+	return RTLSTREAM_ERROR;
+}
 
-	put32(buf, RTLSTREAM_MAGIC_REQ);
-	put64(buf + 4,  freq);
-	put64(buf + 12, rate);
-	put64(buf + 20, bandwidth);
-	buf[28] = mode;
-	buf[29] = codec;
-	buf[30] = (dc_remove ? RTLSTREAM_REQ_FLAG_DC_REMOVE : 0) |
-		  (noise_blanker ? RTLSTREAM_REQ_FLAG_NOISE_BLANKER : 0);
-	buf[31] = nb_threshold;
+const struct rtlsdr_stream_event *rtlsdr_stream_last_event(const rtlsdr_stream_ctx *ctx)
+{
+	return ctx ? &ctx->event : NULL;
+}
 
-	return send_all(ctx->fd, buf, 32) == 0 ? 0 : -1;
+static int read_header(rtlsdr_stream_ctx *ctx, unsigned char *buf, uint32_t magic)
+{
+	uint32_t type;
+	if (recv_all(ctx->fd, buf, 4) < 0)
+		return fail(ctx);
+	if (get32(buf) == RTLSTREAM_MAGIC_EVT) {
+		if (recv_all(ctx->fd, buf + 4, 4) < 0)
+			return fail(ctx);
+		type = get32(buf + 4);
+		if (type != RTLSTREAM_EVT_FREQ_CHANGE && type != RTLSTREAM_EVT_STREAM_END)
+			return fail(ctx);
+		ctx->event.type = type;
+		ctx->event.freq = 0;
+		if (type == RTLSTREAM_EVT_FREQ_CHANGE) {
+			if (recv_all(ctx->fd, buf + 8, 8) < 0)
+				return fail(ctx);
+			ctx->event.freq = get64(buf + 8);
+		} else {
+			fail(ctx);
+		}
+		return RTLSTREAM_READ_EVENT;
+	}
+	if (get32(buf) != magic || recv_all(ctx->fd, buf + 4, 28) < 0)
+		return fail(ctx);
+	return RTLSTREAM_READ_OK;
+}
+
+static int drain(rtlsdr_stream_ctx *ctx, size_t bytes)
+{
+	unsigned char buf[1024];
+	while (bytes) {
+		size_t n = bytes < sizeof(buf) ? bytes : sizeof(buf);
+		if (recv_all(ctx->fd, buf, n) < 0)
+			return fail(ctx);
+		bytes -= n;
+	}
+	return RTLSTREAM_ERROR_CAPACITY;
 }
 
 int rtlsdr_stream_read_iq(rtlsdr_stream_ctx *ctx,
-	struct rtlsdr_stream_iq_hdr *hdr, int16_t *samples, int max_samples)
+	struct rtlsdr_stream_iq_hdr *hdr, int16_t *samples, int max_components)
 {
-	unsigned char hbuf[32];
-	int n;
-
-	if (recv_all(ctx->fd, hbuf, 32) < 0)
-		return -1;
-
-	hdr->magic    = get32(hbuf);
-	hdr->freq     = get64(hbuf + 4);
-	hdr->rate     = get64(hbuf + 12);
-	hdr->seq      = get64(hbuf + 20);
-	hdr->nsamples = get32(hbuf + 28);
-
-	if (hdr->magic != RTLSTREAM_MAGIC_IQ)
-		return -1;
-
-	n = (int)hdr->nsamples;
-	if (n > max_samples)
-		n = max_samples;
-	if (recv_all(ctx->fd, samples, (size_t)n * sizeof(int16_t)) < 0)
-		return -1;
-
-	return n;
+	unsigned char buf[32];
+	uint32_t i;
+	int result;
+	if (!ctx || !hdr || max_components < 0 || (!samples && max_components))
+		return RTLSTREAM_ERROR;
+	result = read_header(ctx, buf, RTLSTREAM_MAGIC_IQ);
+	if (result != RTLSTREAM_READ_OK)
+		return result;
+	hdr->magic = get32(buf);
+	hdr->freq = get64(buf + 4);
+	hdr->rate = get64(buf + 12);
+	hdr->seq = get64(buf + 20);
+	hdr->nsamples = get32(buf + 28);
+	if (hdr->nsamples > RTLSTREAM_MAX_IQ_COMPONENTS || (hdr->nsamples & 1))
+		return fail(ctx);
+	if (hdr->nsamples > (uint32_t)max_components)
+		return drain(ctx, (size_t)hdr->nsamples * 2);
+	if (recv_all(ctx->fd, samples, (size_t)hdr->nsamples * 2) < 0)
+		return fail(ctx);
+	for (i = 0; i < hdr->nsamples; i++) {
+		unsigned char *p = (unsigned char *)(samples + i);
+		uint32_t value = ((uint32_t)p[0] << 8) | p[1];
+		samples[i] = (int16_t)(value < 32768 ? (int32_t)value : (int32_t)value - 65536);
+	}
+	return RTLSTREAM_READ_OK;
 }
 
 int rtlsdr_stream_read_fft(rtlsdr_stream_ctx *ctx,
 	struct rtlsdr_stream_fft_hdr *hdr, float *power, int max_bins)
 {
-	unsigned char hbuf[36];
-	int n;
-
-	if (recv_all(ctx->fd, hbuf, 36) < 0)
-		return -1;
-
-	hdr->magic       = get32(hbuf);
-	hdr->freq        = get64(hbuf + 4);
-	hdr->rate        = get64(hbuf + 12);
-	hdr->seq         = get64(hbuf + 20);
-	hdr->bins        = get32(hbuf + 28);
-	hdr->payload_len = get32(hbuf + 32);
-
-	if (hdr->magic != RTLSTREAM_MAGIC_FFT)
-		return -1;
-
-	n = (int)(hdr->bins <= (uint32_t)max_bins ? hdr->bins : (uint32_t)max_bins) * (int)sizeof(float);
-	if ((int)hdr->payload_len != n) {
-		unsigned char *tmp = (unsigned char *)malloc(hdr->payload_len);
-		if (!tmp)
-			return -1;
-		if (recv_all(ctx->fd, tmp, hdr->payload_len) < 0) {
-			free(tmp);
-			return -1;
-		}
-		free(tmp);
-		memset(power, 0, (size_t)n);
-		return 0;
+	unsigned char buf[32];
+	uint32_t i;
+	int result;
+	if (!ctx || !hdr || max_bins < 0 || (!power && max_bins) ||
+	    sizeof(float) != 4 || FLT_RADIX != 2 || FLT_MANT_DIG != 24 || FLT_MAX_EXP != 128)
+		return RTLSTREAM_ERROR;
+	result = read_header(ctx, buf, RTLSTREAM_MAGIC_FFT);
+	if (result != RTLSTREAM_READ_OK)
+		return result;
+	hdr->magic = get32(buf);
+	hdr->freq = get64(buf + 4);
+	hdr->rate = get64(buf + 12);
+	hdr->seq = get64(buf + 20);
+	hdr->bins = get32(buf + 28);
+	if (hdr->bins < 2 || hdr->bins > RTLSTREAM_MAX_FFT_BINS)
+		return fail(ctx);
+	if (hdr->bins > (uint32_t)max_bins)
+		return drain(ctx, (size_t)hdr->bins * 4);
+	if (recv_all(ctx->fd, power, (size_t)hdr->bins * 4) < 0)
+		return fail(ctx);
+	for (i = 0; i < hdr->bins; i++) {
+		uint32_t bits = get32((unsigned char *)(power + i));
+		memcpy(power + i, &bits, sizeof(bits));
 	}
-	if (recv_all(ctx->fd, power, (size_t)n) < 0)
-		return -1;
-
-	return 0;
+	return RTLSTREAM_READ_OK;
 }
