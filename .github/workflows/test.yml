@@ -59,7 +59,7 @@ jobs:
 
   sanitizers:
     name: Linux / ${{ matrix.name }}
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -70,20 +70,20 @@ jobs:
           - name: TSan
             flags: -fsanitize=thread -fno-omit-frame-pointer
     env:
-      CC: clang-14
-      CXX: clang++-14
+      CC: clang-18
+      CXX: clang++-18
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
       TSAN_OPTIONS: halt_on_error=1
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y cmake libusb-1.0-0-dev clang-14 libclang-rt-14-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y cmake libusb-1.0-0-dev clang-18 libclang-rt-18-dev
       - name: Configure TSan-compatible address layout
         if: matrix.name == 'TSan'
         run: |
-          # LLVM 14 TSan reserves a fixed shadow range; newer runner kernels
-          # can otherwise fail before main with an unexpected memory mapping.
+          # TSan reserves fixed shadow ranges; newer runner kernels can
+          # otherwise fail before main with an unexpected memory mapping.
           sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Configure instrumented CPU build
         run: >-
