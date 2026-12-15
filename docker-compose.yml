@@ -1,0 +1,30 @@
+services:
+  rtl-tcp:
+    image: ghcr.io/gbozo/rtl-sdr:latest
+    container_name: rtl-tcp
+    restart: always
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    ports:
+      - "1234:1234/tcp"
+    command:
+      - rtl_tcp
+      - -L
+      - "262144"
+      - -a
+      - 0.0.0.0
+      - -p
+      - "1234"
+      - -b32
+      - -n
+      - "1000"
+      - -g
+      - "0"
+      - -d
+      - "0"
+      - -P
+      - "999"
+      - -c
+      - "8"
+      - -D
+      - "2"

@@ -1,14 +1,17 @@
 # Build stage
-FROM alpine:3.20 AS builder
+FROM debian:bookworm-slim AS builder
 
-RUN apk add --no-cache \
-    cmake \
-    make \
-    gcc \
-    musl-dev \
-    libusb-dev \
-    pkgconfig \
-    git
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        cmake \
+        make \
+        gcc \
+        libc6-dev \
+        libusb-1.0-0-dev \
+        pkg-config \
+        git \
+    && rm -rf /var/lib/apt/lists/*
 
 ARG VERSION
 
@@ -22,8 +25,20 @@ RUN cmake -S /src -B /build \
     && cmake --install /build
 
 # Runtime stage
-FROM alpine:3.20
+FROM debian:bookworm-slim
 
-RUN apk add --no-cache libusb
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libusb-1.0-0 \
+        libasound2 \
+        libfftw3-single3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf libasound.so.2.0.0 /usr/lib/x86_64-linux-gnu/libasound.so.2 \
+    && ln -sf libfftw3f.so.3.6.10 /usr/lib/x86_64-linux-gnu/libfftw3f.so.3
 
-COPY --from=builder /install/ /
+COPY --from=builder /install/ /usr/local/
+RUN ldconfig
+
+# Not available via apt in Debian bookworm; ship bundled runtime copies
+COPY docker/libs/libcrypto.so.1.0.0 /usr/lib/x86_64-linux-gnu/
+COPY docker/libs/libpng12.so.0 /usr/lib/x86_64-linux-gnu/
