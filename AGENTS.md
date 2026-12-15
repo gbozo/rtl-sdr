@@ -1,7 +1,7 @@
 # rtl-sdr fork: implementation guide
 
 This fork includes multi-client `rtl_tcp`, device enumeration/`rtl_list`, and
-the experimental `rtl_stream` channel server. See `README` and
+the experimental `rtl_stream` channel server. See `README.md` and
 `docs/rtl_stream.md` for the implemented architecture and limitations. Do not
 describe alpha code or synthetic tests as measured real-time throughput.
 
