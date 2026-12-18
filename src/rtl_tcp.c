@@ -193,6 +193,7 @@ static int enable_biastee = 0;
 static volatile int do_exit = 0;
 static pthread_mutex_t dev_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int gain_mode_state = 0; /* 0 = auto, 1 = manual */
+static int digital_agc_state = 0; /* RTL2832 digital AGC: 0 = off, 1 = on */
 static int bias_tee_state = 0;  /* 0 = off, 1 = on */
 static int control_port_state = 1234;
 static int readonly_port_state = 1235;
@@ -622,10 +623,13 @@ static void *client_cmd_worker(void *arg)
 			printf("set test mode %u\n", ntohl(cmd.param));
 			rtlsdr_set_testmode(dev, ntohl(cmd.param));
 			break;
-		case 0x08:
-			printf("set agc mode %u\n", ntohl(cmd.param));
-			rtlsdr_set_agc_mode(dev, ntohl(cmd.param));
+		case 0x08: {
+			unsigned int on = ntohl(cmd.param);
+			printf("set agc mode %u\n", on);
+			if (rtlsdr_set_agc_mode(dev, (int)on) == 0)
+				digital_agc_state = on ? 1 : 0;
 			break;
+		}
 		case 0x09:
 			printf("set direct sampling %u\n", ntohl(cmd.param));
 			rtlsdr_set_direct_sampling(dev, ntohl(cmd.param));
@@ -683,6 +687,7 @@ static void http_get_settings(void *ctx, struct rtl_tcp_settings *s,
 	s->sample_rate = rtlsdr_get_sample_rate(dev);
 	s->gain = rtlsdr_get_tuner_gain(dev);
 	s->gain_mode = gain_mode_state;
+	s->digital_agc = digital_agc_state;
 	s->direct_sampling = rtlsdr_get_direct_sampling(dev);
 	s->ppm = rtlsdr_get_freq_correction(dev);
 	s->bias_tee = bias_tee_state;
@@ -761,6 +766,18 @@ static int http_set_gain_mode(void *ctx, int manual)
 	return r;
 }
 
+static int http_set_digital_agc(void *ctx, int on)
+{
+	int r;
+	(void)ctx;
+	pthread_mutex_lock(&dev_mutex);
+	r = rtlsdr_set_agc_mode(dev, on);
+	if (r == 0)
+		digital_agc_state = on ? 1 : 0;
+	pthread_mutex_unlock(&dev_mutex);
+	return r;
+}
+
 static int http_set_direct_sampling(void *ctx, int mode)
 {
 	int r;
@@ -800,6 +817,7 @@ static const struct rtl_tcp_http_ops http_ops = {
 	http_set_sample_rate,
 	http_set_gain,
 	http_set_gain_mode,
+	http_set_digital_agc,
 	http_set_direct_sampling,
 	http_set_ppm,
 	http_set_bias_tee
@@ -1020,6 +1038,7 @@ void usage(void)
 	       DEFAULT_RING_SLOT_COUNT);
 	printf("\t[-d device index or serial (default: 0)]\n");
 	printf("\t[-P ppm_error (default: 0)]\n");
+	printf("\t[-A enable RTL2832 digital AGC (default: off)]\n");
 	printf("\t[-T enable bias-T on GPIO PIN 0 (works for rtl-sdr.com v3 dongles)]\n");
 	printf("\t[-D enable direct sampling (default: off)]\n");
 	printf("\t[-c max clients (default: %d)]\n", DEFAULT_MAX_CLIENTS);
@@ -1058,6 +1077,7 @@ int main(int argc, char **argv)
 	int dev_given = 0;
 	int gain = 0;
 	int ppm_error = 0;
+	int enable_digital_agc = 0;
 	int direct_sampling = 0;
 	struct timeval tv = {1, 0};
 	SOCKET listensocket = 0;
@@ -1082,7 +1102,7 @@ int main(int argc, char **argv)
 		clients[i].state = CLIENT_FREE;
 	}
 
-	while ((opt = getopt(argc, argv, "a:p:r:f:g:s:b:L:n:d:P:TDc:w:")) != -1) {
+	while ((opt = getopt(argc, argv, "a:p:r:f:g:s:b:L:n:d:P:TADc:w:")) != -1) {
 		switch (opt) {
 		case 'd':
 			dev_index = verbose_device_search(optarg);
@@ -1133,6 +1153,9 @@ int main(int argc, char **argv)
 			break;
 		case 'T':
 			enable_biastee = 1;
+			break;
+		case 'A':
+			enable_digital_agc = 1;
 			break;
 		case 'D':
 			direct_sampling = 1;
@@ -1225,6 +1248,18 @@ int main(int argc, char **argv)
 			fprintf(stderr, "WARNING: Failed to set tuner gain.\n");
 		else
 			fprintf(stderr, "Tuner gain set to %f dB.\n", gain / 10.0);
+	}
+
+	if (enable_digital_agc) {
+		r = rtlsdr_set_agc_mode(dev, 1);
+		if (r < 0) {
+			fprintf(stderr, "WARNING: Failed to enable RTL2832 digital AGC.\n");
+			digital_agc_state = 0;
+		} else {
+			digital_agc_state = 1;
+		}
+	} else {
+		digital_agc_state = 0;
 	}
 
 	rtlsdr_set_bias_tee(dev, enable_biastee);

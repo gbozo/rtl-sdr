@@ -73,7 +73,8 @@ JSON/SSE/WebSocket API.*
   sampling (Q branch / input 2), and clients can also switch direct sampling
   at runtime with the standard rtl_tcp command `0x09`.
 - **JSON control API + built-in web UI** — control frequency, sample rate,
-  gain/gain mode, direct sampling, PPM correction, and bias-T over HTTP,
+  tuner gain/gain mode, RTL2832 digital AGC, direct sampling, PPM correction,
+  and bias-T over HTTP,
   either from the bundled web page or from scripts/Python on a remote PC.
   Live changes are pushed to the page over Server-Sent Events (`/api/events`);
   a WebSocket endpoint (`/api/ws`) is also available for bidirectional control.
@@ -102,6 +103,7 @@ JSON/SSE/WebSocket API.*
 | `-s <Hz>` | Sample rate | `2048000` |
 | `-d <index\|serial>` | Device index or serial number | `0` |
 | `-P <ppm>` | Frequency correction in ppm | `0` |
+| `-A` | Enable the RTL2832 demodulator digital AGC | off |
 | `-T` | Enable bias-T on GPIO pin 0 (supported dongles) | off |
 | `-D` | Enable direct sampling at startup (input 2 / Q branch) | off |
 | `-b <n>` | Number of USB transfer buffers | `15` (library default) |
@@ -181,6 +183,7 @@ live; it can be toggled off from the page.
 | `sample_rate` | integer | Hz, positive 32-bit | yes | yes |
 | `gain` | integer | Tenths of a dB (e.g. `297` = 29.7 dB) | yes | yes |
 | `gain_mode` | string | `"auto"` or `"manual"` (also accepts `0`/`1` or boolean) | yes | yes |
+| `digital_agc` | boolean | RTL2832 demodulator digital AGC (`true`/`false`, also accepts `0`/`1` or `"on"`/`"off"`) | yes | yes |
 | `direct_sampling` | integer | `0` = off/tuner, `1` = I-ADC input 1, `2` = Q-ADC input 2 | yes | yes |
 | `ppm` | integer | Frequency correction in ppm | yes | yes |
 | `bias_tee` | boolean | `true`/`false` (also accepts `0`/`1` or `"on"`/`"off"`) | yes | yes |
@@ -203,6 +206,7 @@ Response:
   "sample_rate": 2048000,
   "gain": 0,
   "gain_mode": "auto",
+  "digital_agc": false,
   "direct_sampling": 2,
   "ppm": 999,
   "bias_tee": false,
@@ -250,6 +254,7 @@ curl -X POST http://192.168.1.50:8090/api/settings \
         "direct_sampling": 2,
         "gain_mode": "manual",
         "gain": 297,
+        "digital_agc": false,
         "ppm": 999,
         "bias_tee": true
       }'

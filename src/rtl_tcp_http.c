@@ -99,6 +99,8 @@ struct settings_patch {
 	int gain;
 	int has_gain_mode;
 	int gain_mode;
+	int has_digital_agc;
+	int digital_agc;
 	int has_direct_sampling;
 	int direct_sampling;
 	int has_ppm;
@@ -248,12 +250,14 @@ static int build_settings_json(const struct rtl_tcp_http_ops *ops,
 	if (appendf(buf, bufsz, &off,
 		    "{\"ok\":true,\"frequency\":%u,\"sample_rate\":%u,"
 		    "\"gain\":%d,\"gain_mode\":\"%s\","
+		    "\"digital_agc\":%s,"
 		    "\"direct_sampling\":%d,\"ppm\":%d,"
 		    "\"bias_tee\":%s,\"clients\":%d,\"max_clients\":%d,"
 		    "\"control_port\":%d,\"readonly_port\":%d,\"http_port\":%d,"
 		    "\"tuner_type\":%d,\"gains\":[",
 		    (unsigned int)s.frequency, (unsigned int)s.sample_rate,
 		    s.gain, s.gain_mode ? "manual" : "auto",
+		    s.digital_agc ? "true" : "false",
 		    s.direct_sampling, s.ppm,
 		    s.bias_tee ? "true" : "false",
 		    s.clients, s.max_clients,
@@ -304,6 +308,10 @@ static int build_field_json(const struct rtl_tcp_http_ops *ops,
 		return appendf(buf, bufsz, &off,
 			       "{\"ok\":true,\"gain_mode\":\"%s\"}\n",
 			       s.gain_mode ? "manual" : "auto");
+	if (strcmp(field, "digital_agc") == 0)
+		return appendf(buf, bufsz, &off,
+			       "{\"ok\":true,\"digital_agc\":%s}\n",
+			       s.digital_agc ? "true" : "false");
 	if (strcmp(field, "direct_sampling") == 0)
 		return appendf(buf, bufsz, &off,
 			       "{\"ok\":true,\"direct_sampling\":%d}\n",
@@ -363,6 +371,7 @@ static int is_known_field(const char *key)
 	       strcmp(key, "sample_rate") == 0 ||
 	       strcmp(key, "gain") == 0 ||
 	       strcmp(key, "gain_mode") == 0 ||
+	       strcmp(key, "digital_agc") == 0 ||
 	       strcmp(key, "direct_sampling") == 0 ||
 	       strcmp(key, "ppm") == 0 ||
 	       strcmp(key, "bias_tee") == 0;
@@ -494,6 +503,24 @@ static int patch_field(const char *key, const struct json_value *v,
 			return -1;
 		}
 		patch->has_gain_mode = 1;
+	} else if (strcmp(key, "digital_agc") == 0) {
+		if (v->type == 2) {
+			patch->digital_agc = v->boolean ? 1 : 0;
+		} else if (v->type == 1 && (v->number == 0 || v->number == 1)) {
+			patch->digital_agc = (int)v->number;
+		} else if (v->type == 0 &&
+			   (strcmp(v->string, "on") == 0 ||
+			    strcmp(v->string, "true") == 0)) {
+			patch->digital_agc = 1;
+		} else if (v->type == 0 &&
+			   (strcmp(v->string, "off") == 0 ||
+			    strcmp(v->string, "false") == 0)) {
+			patch->digital_agc = 0;
+		} else {
+			snprintf(err, errlen, "digital_agc must be true/false or 0/1");
+			return -1;
+		}
+		patch->has_digital_agc = 1;
 	} else if (strcmp(key, "direct_sampling") == 0) {
 		if (v->type != 1 || v->number < 0 || v->number > 2) {
 			snprintf(err, errlen, "direct_sampling must be 0, 1, or 2");
@@ -657,6 +684,13 @@ static int apply_patch(const struct rtl_tcp_http_ops *ops,
 		r = ops->set_gain(ops->ctx, p->gain);
 		if (r < 0) {
 			snprintf(err, errlen, "failed to set gain (%d)", r);
+			return -1;
+		}
+	}
+	if (p->has_digital_agc) {
+		r = ops->set_digital_agc(ops->ctx, p->digital_agc);
+		if (r < 0) {
+			snprintf(err, errlen, "failed to set digital_agc (%d)", r);
 			return -1;
 		}
 	}

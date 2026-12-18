@@ -107,6 +107,9 @@ class RtlTcpApi:
                 raise ValueError("gain mode must be auto/manual or True/False")
         return self.set_settings(gain_mode=mode)
 
+    def set_digital_agc(self, enabled):
+        return self.set_settings(digital_agc=bool(enabled))
+
     def set_direct_sampling(self, mode):
         return self.set_settings(direct_sampling=int(mode))
 
@@ -126,6 +129,9 @@ def main():
     bias = sub.add_parser("bias-tee", help="control or query the bias-T")
     bias.add_argument("state", choices=["on", "off", "status"])
 
+    agc = sub.add_parser("digital-agc", help="control or query RTL2832 digital AGC")
+    agc.add_argument("state", choices=["on", "off", "status"])
+
     status = sub.add_parser("status", help="show all settings as JSON")
     del status
 
@@ -138,6 +144,11 @@ def main():
                 result = api.get("bias_tee")
             else:
                 result = api.set_bias_tee(args.state == "on")
+        elif args.command == "digital-agc":
+            if args.state == "status":
+                result = api.get("digital_agc")
+            else:
+                result = api.set_digital_agc(args.state == "on")
         elif args.command == "status":
             result = api.get_settings()
         else:

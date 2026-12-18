@@ -18,6 +18,7 @@ struct rtl_tcp_settings {
 	uint32_t sample_rate;
 	int gain;             /* tenths of a dB */
 	int gain_mode;        /* 0 = auto, 1 = manual */
+	int digital_agc;      /* RTL2832 digital AGC: 0 = off, 1 = on */
 	int direct_sampling;  /* 0 = off, 1 = I input, 2 = Q input */
 	int ppm;
 	int bias_tee;         /* 0 = off, 1 = on */
@@ -37,6 +38,7 @@ struct rtl_tcp_http_ops {
 	int (*set_sample_rate)(void *ctx, uint32_t sample_rate);
 	int (*set_gain)(void *ctx, int gain);
 	int (*set_gain_mode)(void *ctx, int manual);
+	int (*set_digital_agc)(void *ctx, int on);
 	int (*set_direct_sampling)(void *ctx, int mode);
 	int (*set_ppm)(void *ctx, int ppm);
 	int (*set_bias_tee)(void *ctx, int on);
