@@ -8,7 +8,7 @@ Example from another machine on the network:
     api = RtlTcpApi("192.168.1.50", port=8090)
     print(api.get_settings())
     print(api.set_bias_tee(True))       # enable bias-T
-    print(api.set_frequency(7_100_000)) # tune to 7.1 MHz
+    print(api.set_frequency(7_100_000)) # tune to 7.1 MHz (relative to upconverter)
 
 Command line example:
 
@@ -109,6 +109,9 @@ class RtlTcpApi:
 
     def set_digital_agc(self, enabled):
         return self.set_settings(digital_agc=bool(enabled))
+
+    def set_upconverter(self, offset_hz):
+        return self.set_settings(upconverter=int(offset_hz))
 
     def set_direct_sampling(self, mode):
         return self.set_settings(direct_sampling=int(mode))

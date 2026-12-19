@@ -14,7 +14,9 @@
 #include <stdint.h>
 
 struct rtl_tcp_settings {
-	uint32_t frequency;
+	uint32_t frequency;        /* requested frequency, relative to upconverter */
+	uint32_t actual_frequency; /* hardware center frequency = frequency + upconverter */
+	uint32_t upconverter;      /* configured upconverter offset in Hz (0 = none) */
 	uint32_t sample_rate;
 	int gain;             /* tenths of a dB */
 	int gain_mode;        /* 0 = auto, 1 = manual */
@@ -42,6 +44,7 @@ struct rtl_tcp_http_ops {
 	int (*set_direct_sampling)(void *ctx, int mode);
 	int (*set_ppm)(void *ctx, int ppm);
 	int (*set_bias_tee)(void *ctx, int on);
+	int (*set_upconverter)(void *ctx, uint32_t upconverter);
 };
 
 struct rtl_tcp_http_server;

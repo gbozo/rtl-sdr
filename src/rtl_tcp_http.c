@@ -107,6 +107,8 @@ struct settings_patch {
 	int ppm;
 	int has_bias_tee;
 	int bias_tee;
+	int has_upconverter;
+	uint32_t upconverter;
 };
 
 static const char *skip_ws(const char *p)
@@ -248,14 +250,18 @@ static int build_settings_json(const struct rtl_tcp_http_ops *ops,
 		gain_count = HTTP_MAX_GAINS;
 
 	if (appendf(buf, bufsz, &off,
-		    "{\"ok\":true,\"frequency\":%u,\"sample_rate\":%u,"
+		    "{\"ok\":true,\"frequency\":%u,\"actual_frequency\":%u,"
+		    "\"upconverter\":%u,\"sample_rate\":%u,"
 		    "\"gain\":%d,\"gain_mode\":\"%s\","
 		    "\"digital_agc\":%s,"
 		    "\"direct_sampling\":%d,\"ppm\":%d,"
 		    "\"bias_tee\":%s,\"clients\":%d,\"max_clients\":%d,"
 		    "\"control_port\":%d,\"readonly_port\":%d,\"http_port\":%d,"
 		    "\"tuner_type\":%d,\"gains\":[",
-		    (unsigned int)s.frequency, (unsigned int)s.sample_rate,
+		    (unsigned int)s.frequency,
+		    (unsigned int)s.actual_frequency,
+		    (unsigned int)s.upconverter,
+		    (unsigned int)s.sample_rate,
 		    s.gain, s.gain_mode ? "manual" : "auto",
 		    s.digital_agc ? "true" : "false",
 		    s.direct_sampling, s.ppm,
@@ -296,6 +302,14 @@ static int build_field_json(const struct rtl_tcp_http_ops *ops,
 		return appendf(buf, bufsz, &off,
 			       "{\"ok\":true,\"frequency\":%u}\n",
 			       (unsigned int)s.frequency);
+	if (strcmp(field, "actual_frequency") == 0)
+		return appendf(buf, bufsz, &off,
+			       "{\"ok\":true,\"actual_frequency\":%u}\n",
+			       (unsigned int)s.actual_frequency);
+	if (strcmp(field, "upconverter") == 0)
+		return appendf(buf, bufsz, &off,
+			       "{\"ok\":true,\"upconverter\":%u}\n",
+			       (unsigned int)s.upconverter);
 	if (strcmp(field, "sample_rate") == 0)
 		return appendf(buf, bufsz, &off,
 			       "{\"ok\":true,\"sample_rate\":%u}\n",
@@ -374,6 +388,7 @@ static int is_known_field(const char *key)
 	       strcmp(key, "digital_agc") == 0 ||
 	       strcmp(key, "direct_sampling") == 0 ||
 	       strcmp(key, "ppm") == 0 ||
+	       strcmp(key, "upconverter") == 0 ||
 	       strcmp(key, "bias_tee") == 0;
 }
 
@@ -535,6 +550,14 @@ static int patch_field(const char *key, const struct json_value *v,
 		}
 		patch->ppm = (int)v->number;
 		patch->has_ppm = 1;
+	} else if (strcmp(key, "upconverter") == 0) {
+		if (v->type != 1 || v->number < 0 ||
+		    (unsigned long long)v->number > UINT32_MAX) {
+			snprintf(err, errlen, "upconverter must be an unsigned 32-bit integer");
+			return -1;
+		}
+		patch->upconverter = (uint32_t)v->number;
+		patch->has_upconverter = 1;
 	} else if (strcmp(key, "bias_tee") == 0) {
 		if (v->type == 2) {
 			patch->bias_tee = v->boolean ? 1 : 0;
@@ -652,6 +675,13 @@ static int apply_patch(const struct rtl_tcp_http_ops *ops,
 {
 	int r;
 
+	if (p->has_upconverter) {
+		r = ops->set_upconverter(ops->ctx, p->upconverter);
+		if (r < 0) {
+			snprintf(err, errlen, "failed to set upconverter (%d)", r);
+			return -1;
+		}
+	}
 	if (p->has_direct_sampling) {
 		r = ops->set_direct_sampling(ops->ctx, p->direct_sampling);
 		if (r < 0) {
@@ -1503,6 +1533,7 @@ static int handle_client(struct rtl_tcp_http_server *srv, SOCKET sock)
 		}
 		if (strcmp(path, "/api/gains") == 0 ||
 		    strcmp(path, "/api/tuner_type") == 0 ||
+		    strcmp(path, "/api/actual_frequency") == 0 ||
 		    strcmp(path, "/api/clients") == 0 ||
 		    strcmp(path, "/api/max_clients") == 0 ||
 		    strcmp(path, "/api/ports") == 0 ||

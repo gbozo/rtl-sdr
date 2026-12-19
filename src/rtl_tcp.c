@@ -20,7 +20,9 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <string.h>
 #include <stdio.h>
@@ -198,9 +200,27 @@ static int bias_tee_state = 0;  /* 0 = off, 1 = on */
 static int control_port_state = 1234;
 static int readonly_port_state = 1235;
 static int http_port_state = 8090;
+static uint32_t upconverter_hz = 0;
 
 static pthread_cond_t data_cond;
 static pthread_mutex_t data_mutex;
+
+static int logical_to_hardware_frequency(uint32_t logical, uint32_t *hardware)
+{
+	uint64_t hw = (uint64_t)logical + (uint64_t)upconverter_hz;
+
+	if (hw > UINT32_MAX)
+		return -1;
+	*hardware = (uint32_t)hw;
+	return 0;
+}
+
+static uint32_t hardware_to_logical_frequency(uint32_t hardware)
+{
+	if (hardware < upconverter_hz)
+		return 0;
+	return hardware - upconverter_hz;
+}
 
 typedef struct { /* structure size must be multiple of 2 bytes */
 	char magic[4];
@@ -591,10 +611,23 @@ static void *client_cmd_worker(void *arg)
 
 		pthread_mutex_lock(&dev_mutex);
 		switch (cmd.cmd) {
-		case 0x01:
-			printf("set freq %u\n", ntohl(cmd.param));
-			rtlsdr_set_center_freq(dev, ntohl(cmd.param));
+		case 0x01: {
+			unsigned int requested = ntohl(cmd.param);
+			uint32_t hardware_frequency;
+			printf("set freq %u\n", requested);
+			if (logical_to_hardware_frequency(requested,
+							  &hardware_frequency) < 0) {
+				fprintf(stderr,
+					"set freq %u Hz exceeds hardware range with upconverter %u Hz\n",
+					requested, upconverter_hz);
+				break;
+			}
+			if (upconverter_hz)
+				printf("tune hardware %u Hz (relative %u Hz + upconverter %u Hz)\n",
+				       hardware_frequency, requested, upconverter_hz);
+			rtlsdr_set_center_freq(dev, hardware_frequency);
 			break;
+		}
 		case 0x02:
 			printf("set sample rate %u\n", ntohl(cmd.param));
 			rtlsdr_set_sample_rate(dev, ntohl(cmd.param));
@@ -683,7 +716,9 @@ static void http_get_settings(void *ctx, struct rtl_tcp_settings *s,
 
 	(void)ctx;
 	pthread_mutex_lock(&dev_mutex);
-	s->frequency = rtlsdr_get_center_freq(dev);
+	s->actual_frequency = rtlsdr_get_center_freq(dev);
+	s->frequency = hardware_to_logical_frequency(s->actual_frequency);
+	s->upconverter = upconverter_hz;
 	s->sample_rate = rtlsdr_get_sample_rate(dev);
 	s->gain = rtlsdr_get_tuner_gain(dev);
 	s->gain_mode = gain_mode_state;
@@ -727,9 +762,16 @@ static void http_get_settings(void *ctx, struct rtl_tcp_settings *s,
 static int http_set_frequency(void *ctx, uint32_t frequency)
 {
 	int r;
+	uint32_t hardware_frequency;
 	(void)ctx;
+
 	pthread_mutex_lock(&dev_mutex);
-	r = rtlsdr_set_center_freq(dev, frequency);
+	if (logical_to_hardware_frequency(frequency,
+					  &hardware_frequency) < 0) {
+		pthread_mutex_unlock(&dev_mutex);
+		return -1;
+	}
+	r = rtlsdr_set_center_freq(dev, hardware_frequency);
 	pthread_mutex_unlock(&dev_mutex);
 	return r == -2 ? 0 : r;
 }
@@ -810,6 +852,36 @@ static int http_set_bias_tee(void *ctx, int on)
 	return r;
 }
 
+static int http_set_upconverter(void *ctx, uint32_t upconverter)
+{
+	uint32_t old_upconverter;
+	uint32_t actual;
+	uint32_t logical;
+	uint32_t new_actual;
+	int r = 0;
+	(void)ctx;
+
+	pthread_mutex_lock(&dev_mutex);
+	old_upconverter = upconverter_hz;
+	actual = rtlsdr_get_center_freq(dev);
+	logical = hardware_to_logical_frequency(actual);
+	upconverter_hz = upconverter;
+	if (logical_to_hardware_frequency(logical, &new_actual) < 0) {
+		upconverter_hz = old_upconverter;
+		pthread_mutex_unlock(&dev_mutex);
+		return -1;
+	}
+	if (actual != 0) {
+		r = rtlsdr_set_center_freq(dev, new_actual);
+		if (r < 0) {
+			upconverter_hz = old_upconverter;
+			rtlsdr_set_center_freq(dev, actual);
+		}
+	}
+	pthread_mutex_unlock(&dev_mutex);
+	return r == -2 ? 0 : r;
+}
+
 static const struct rtl_tcp_http_ops http_ops = {
 	NULL,
 	http_get_settings,
@@ -820,7 +892,8 @@ static const struct rtl_tcp_http_ops http_ops = {
 	http_set_digital_agc,
 	http_set_direct_sampling,
 	http_set_ppm,
-	http_set_bias_tee
+	http_set_bias_tee,
+	http_set_upconverter
 };
 
 /* ======================================================================
@@ -1018,6 +1091,383 @@ static void *async_reader_thread(void *arg)
 }
 
 /* ======================================================================
+ * Configuration file
+ * ====================================================================== */
+
+static char *trim_whitespace(char *s)
+{
+	char *end;
+
+	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+		s++;
+	end = s + strlen(s);
+	while (end > s &&
+	       (end[-1] == ' ' || end[-1] == '\t' ||
+		end[-1] == '\r' || end[-1] == '\n'))
+		end--;
+	*end = '\0';
+	return s;
+}
+
+static int str_case_equal(const char *a, const char *b)
+{
+	while (*a && *b) {
+		unsigned char ca = (unsigned char)*a++;
+		unsigned char cb = (unsigned char)*b++;
+
+		if (ca >= 'A' && ca <= 'Z')
+			ca = (unsigned char)(ca - 'A' + 'a');
+		if (cb >= 'A' && cb <= 'Z')
+			cb = (unsigned char)(cb - 'A' + 'a');
+		if (ca != cb)
+			return 0;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+static int parse_u32_frequency(const char *value, uint32_t *out)
+{
+	char buf[128];
+	double v;
+
+	if (strlen(value) >= sizeof(buf))
+		return -1;
+	strcpy(buf, value);
+	v = atofs(buf);
+	if (v != v || v < 0 || v > (double)UINT32_MAX)
+		return -1;
+	*out = (uint32_t)v;
+	return 0;
+}
+
+static int parse_int_range(const char *value, long min, long max, long *out)
+{
+	char *end = NULL;
+	long v;
+
+	errno = 0;
+	v = strtol(value, &end, 10);
+	if (end == value || *end != '\0' || errno == ERANGE ||
+	    v < min || v > max)
+		return -1;
+	*out = v;
+	return 0;
+}
+
+static int parse_bool_value(const char *value, int *out)
+{
+	if (str_case_equal(value, "true") || str_case_equal(value, "on") ||
+	    str_case_equal(value, "yes") || strcmp(value, "1") == 0) {
+		*out = 1;
+		return 0;
+	}
+	if (str_case_equal(value, "false") || str_case_equal(value, "off") ||
+	    str_case_equal(value, "no") || strcmp(value, "0") == 0) {
+		*out = 0;
+		return 0;
+	}
+	return -1;
+}
+
+static int parse_gain_db(const char *value, int *out)
+{
+	char *end = NULL;
+	double v;
+
+	errno = 0;
+	v = strtod(value, &end);
+	if (end == value || *end != '\0' || errno == ERANGE ||
+	    v != v || v < 0 || v > 1000)
+		return -1;
+	*out = (int)(v * 10);
+	return 0;
+}
+
+static char *extract_config_path(int argc, char **argv)
+{
+	char *path = NULL;
+	int i;
+
+	for (i = 1; i < argc; i++) {
+		char *arg = argv[i];
+
+		if (strcmp(arg, "--") == 0)
+			break;
+		if (strcmp(arg, "-C") == 0 || strcmp(arg, "--config") == 0) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "%s requires a file path\n", arg);
+				exit(1);
+			}
+			if (strcmp(arg, "--config") == 0)
+				argv[i] = (char *)"-C";
+			path = argv[++i];
+		} else if (strncmp(arg, "-C", 2) == 0 && arg[2] != '\0') {
+			path = arg + 2;
+		} else if (strncmp(arg, "--config=", 9) == 0) {
+			char *val = arg + 9;
+			if (*val == '\0') {
+				fprintf(stderr, "--config requires a file path\n");
+				exit(1);
+			}
+			arg[0] = '-';
+			arg[1] = 'C';
+			memmove(arg + 2, val, strlen(val) + 1);
+			path = arg + 2;
+		}
+	}
+	return path;
+}
+
+static int load_config_file(const char *path,
+			    const char **addr, const char **port,
+			    const char **ro_port, const char **web_port,
+			    uint32_t *frequency, uint32_t *upconverter,
+			    uint32_t *samp_rate, int *gain,
+			    int *dev_index, int *dev_given,
+			    int *ppm_error, int *enable_digital_agc,
+			    int *enable_biastee, int *direct_sampling,
+			    uint32_t *buf_num, uint32_t *xfer_buf_len,
+			    unsigned int *ring_slots, int *max_clients)
+{
+	FILE *f;
+	char line[1024];
+	int line_no = 0;
+
+	f = fopen(path, "r");
+	if (!f) {
+		fprintf(stderr, "Failed to open config file %s: %s\n",
+			path, strerror(errno));
+		return -1;
+	}
+
+	while (fgets(line, sizeof(line), f)) {
+		char *p;
+		char *key;
+		char *value;
+		char *eq;
+		char *k;
+		long iv;
+		uint32_t uv;
+		int bv;
+		size_t len;
+
+		line_no++;
+		len = strlen(line);
+		if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+			fprintf(stderr, "%s:%d: line too long\n", path, line_no);
+			fclose(f);
+			return -1;
+		}
+		p = trim_whitespace(line);
+		if (*p == '\0' || *p == '#' || *p == ';')
+			continue;
+
+		eq = strchr(p, '=');
+		if (eq) {
+			*eq = '\0';
+			key = p;
+			value = eq + 1;
+		} else {
+			char *q = p;
+
+			while (*q && !isspace((unsigned char)*q))
+				q++;
+			key = p;
+			if (!*q) {
+				fprintf(stderr, "%s:%d: expected key=value\n",
+					path, line_no);
+				fclose(f);
+				return -1;
+			}
+			*q = '\0';
+			value = q + 1;
+		}
+		key = trim_whitespace(key);
+		value = trim_whitespace(value);
+		if (*key == '\0' || *value == '\0') {
+			fprintf(stderr, "%s:%d: expected key=value\n",
+				path, line_no);
+			fclose(f);
+			return -1;
+		}
+		for (k = key; *k; k++) {
+			unsigned char c = (unsigned char)*k;
+			if (c >= 'A' && c <= 'Z')
+				c = (unsigned char)(c - 'A' + 'a');
+			if (c == '-')
+				c = '_';
+			*k = (char)c;
+		}
+
+		if (strcmp(key, "address") == 0 || strcmp(key, "addr") == 0 ||
+		    strcmp(key, "listen") == 0 ||
+		    strcmp(key, "listen_address") == 0) {
+			*addr = strdup(value);
+		} else if (strcmp(key, "port") == 0 ||
+			   strcmp(key, "control_port") == 0) {
+			if (parse_int_range(value, 0, 65535, &iv) < 0) {
+				fprintf(stderr, "%s:%d: invalid port: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*port = strdup(value);
+		} else if (strcmp(key, "readonly_port") == 0 ||
+			   strcmp(key, "ro_port") == 0) {
+			if (parse_int_range(value, 0, 65535, &iv) < 0) {
+				fprintf(stderr, "%s:%d: invalid readonly_port: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*ro_port = strdup(value);
+		} else if (strcmp(key, "http_port") == 0 ||
+			   strcmp(key, "web_port") == 0) {
+			if (parse_int_range(value, 0, 65535, &iv) < 0) {
+				fprintf(stderr, "%s:%d: invalid http_port: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*web_port = strdup(value);
+		} else if (strcmp(key, "frequency") == 0 ||
+			   strcmp(key, "freq") == 0) {
+			if (parse_u32_frequency(value, &uv) < 0) {
+				fprintf(stderr, "%s:%d: invalid frequency: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*frequency = uv;
+		} else if (strcmp(key, "upconverter") == 0 ||
+			   strcmp(key, "upconverter_hz") == 0) {
+			if (parse_u32_frequency(value, &uv) < 0) {
+				fprintf(stderr, "%s:%d: invalid upconverter: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*upconverter = uv;
+		} else if (strcmp(key, "sample_rate") == 0 ||
+			   strcmp(key, "samplerate") == 0 ||
+			   strcmp(key, "srate") == 0) {
+			if (parse_u32_frequency(value, &uv) < 0 || uv == 0) {
+				fprintf(stderr, "%s:%d: invalid sample_rate: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*samp_rate = uv;
+		} else if (strcmp(key, "gain") == 0) {
+			if (parse_gain_db(value, &bv) < 0) {
+				fprintf(stderr, "%s:%d: invalid gain: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*gain = bv;
+		} else if (strcmp(key, "device") == 0 ||
+			   strcmp(key, "dev") == 0 ||
+			   strcmp(key, "device_index") == 0) {
+			*dev_index = verbose_device_search(value);
+			*dev_given = 1;
+		} else if (strcmp(key, "ppm") == 0 ||
+			   strcmp(key, "ppm_error") == 0) {
+			if (parse_int_range(value, INT_MIN, INT_MAX, &iv) < 0) {
+				fprintf(stderr, "%s:%d: invalid ppm: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*ppm_error = (int)iv;
+		} else if (strcmp(key, "digital_agc") == 0 ||
+			   strcmp(key, "agc") == 0) {
+			if (parse_bool_value(value, &bv) < 0) {
+				fprintf(stderr, "%s:%d: invalid digital_agc: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*enable_digital_agc = bv;
+		} else if (strcmp(key, "bias_tee") == 0 ||
+			   strcmp(key, "biastee") == 0) {
+			if (parse_bool_value(value, &bv) < 0) {
+				fprintf(stderr, "%s:%d: invalid bias_tee: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*enable_biastee = bv;
+		} else if (strcmp(key, "direct_sampling") == 0 ||
+			   strcmp(key, "direct") == 0) {
+			if (parse_int_range(value, 0, 2, &iv) == 0) {
+				*direct_sampling = (int)iv;
+			} else if (parse_bool_value(value, &bv) == 0) {
+				*direct_sampling = bv ? 2 : 0;
+			} else {
+				fprintf(stderr, "%s:%d: invalid direct_sampling: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+		} else if (strcmp(key, "buffers") == 0 ||
+			   strcmp(key, "num_buffers") == 0 ||
+			   strcmp(key, "buf_num") == 0) {
+			if (parse_int_range(value, 1, INT_MAX, &iv) < 0) {
+				fprintf(stderr, "%s:%d: invalid buffers: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*buf_num = (uint32_t)iv;
+		} else if (strcmp(key, "transfer_buffer_length") == 0 ||
+			   strcmp(key, "xfer_buf_len") == 0 ||
+			   strcmp(key, "buf_len") == 0) {
+			if (parse_int_range(value, 512, RING_SLOT_SIZE, &iv) < 0 ||
+			    (iv % 512) != 0) {
+				fprintf(stderr, "%s:%d: invalid transfer_buffer_length: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*xfer_buf_len = (uint32_t)iv;
+		} else if (strcmp(key, "ring_slots") == 0 ||
+			   strcmp(key, "slots") == 0) {
+			if (parse_int_range(value, 1, INT_MAX, &iv) < 0) {
+				fprintf(stderr, "%s:%d: invalid ring_slots: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*ring_slots = (unsigned int)iv;
+		} else if (strcmp(key, "max_clients") == 0 ||
+			   strcmp(key, "clients") == 0) {
+			if (parse_int_range(value, 1, DEFAULT_MAX_CLIENTS, &iv) < 0) {
+				fprintf(stderr, "%s:%d: invalid max_clients: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*max_clients = (int)iv;
+		} else {
+			fprintf(stderr, "%s:%d: unknown option: %s\n",
+				path, line_no, key);
+			fclose(f);
+			return -1;
+		}
+	}
+
+	if (ferror(f)) {
+		fprintf(stderr, "Failed to read config file %s: %s\n",
+			path, strerror(errno));
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	return 0;
+}
+
+/* ======================================================================
  * Usage
  * ====================================================================== */
 
@@ -1028,7 +1478,8 @@ void usage(void)
 	printf("\t[-p listen port (default: %s)]\n", DEFAULT_PORT_STR);
 	printf("\t[-r read-only IQ stream port, commands ignored (default: %s, 0 disables)]\n",
 	       DEFAULT_RO_PORT_STR);
-	printf("\t[-f frequency to tune to [Hz]]\n");
+	printf("\t[-f frequency to tune to [Hz], relative to upconverter]\n");
+	printf("\t[-u upconverter offset [Hz] (default: 0; added to all tune requests)]\n");
 	printf("\t[-g gain (default: 0 for auto)]\n");
 	printf("\t[-s samplerate in Hz (default: %d Hz)]\n", DEFAULT_SAMPLE_RATE_HZ);
 	printf("\t[-b number of USB buffers (default: 15, set by library)]\n");
@@ -1044,6 +1495,7 @@ void usage(void)
 	printf("\t[-c max clients (default: %d)]\n", DEFAULT_MAX_CLIENTS);
 	printf("\t[-w HTTP control port (default: %s, 0 disables)]\n",
 	       DEFAULT_HTTP_PORT_STR);
+	printf("\t[-C config file (key=value; CLI options override file)]\n");
 	exit(1);
 }
 
@@ -1054,12 +1506,14 @@ void usage(void)
 int main(int argc, char **argv)
 {
 	int r, opt, i;
-	char *addr = "127.0.0.1";
+	const char *addr = "127.0.0.1";
 	const char *port = DEFAULT_PORT_STR;
 	const char *ro_port = DEFAULT_RO_PORT_STR;
 	const char *web_port = DEFAULT_HTTP_PORT_STR;
 	struct rtl_tcp_http_server *http_server = NULL;
 	uint32_t frequency = 100000000, samp_rate = DEFAULT_SAMPLE_RATE_HZ;
+	uint32_t upconverter = 0;
+	uint32_t tune_frequency = 0;
 	struct sockaddr_storage local, remote;
 	struct addrinfo *ai;
 	struct addrinfo *aiHead;
@@ -1102,7 +1556,21 @@ int main(int argc, char **argv)
 		clients[i].state = CLIENT_FREE;
 	}
 
-	while ((opt = getopt(argc, argv, "a:p:r:f:g:s:b:L:n:d:P:TADc:w:")) != -1) {
+	{
+		char *config_path = extract_config_path(argc, argv);
+		if (config_path &&
+		    load_config_file(config_path,
+				     &addr, &port, &ro_port, &web_port,
+				     &frequency, &upconverter, &samp_rate,
+				     &gain, &dev_index, &dev_given,
+				     &ppm_error, &enable_digital_agc,
+				     &enable_biastee, &direct_sampling,
+				     &buf_num, &xfer_buf_len,
+				     &ring_slots, &max_clients) < 0)
+			exit(1);
+	}
+
+	while ((opt = getopt(argc, argv, "a:p:r:f:u:g:s:b:L:n:d:P:TADc:w:C:")) != -1) {
 		switch (opt) {
 		case 'd':
 			dev_index = verbose_device_search(optarg);
@@ -1111,6 +1579,15 @@ int main(int argc, char **argv)
 		case 'f':
 			frequency = (uint32_t)atofs(optarg);
 			break;
+		case 'u': {
+			double v = atofs(optarg);
+			if (v != v || v < 0 || v > (double)UINT32_MAX) {
+				fprintf(stderr, "Invalid upconverter frequency %s\n", optarg);
+				exit(1);
+			}
+			upconverter = (uint32_t)v;
+			break;
+		}
 		case 'g':
 			gain = (int)(atof(optarg) * 10); /* tenths of a dB */
 			break;
@@ -1158,7 +1635,10 @@ int main(int argc, char **argv)
 			enable_digital_agc = 1;
 			break;
 		case 'D':
-			direct_sampling = 1;
+			direct_sampling = 2;
+			break;
+		case 'C':
+			/* Config file was loaded before CLI option parsing */
 			break;
 		case 'c':
 			max_clients = atoi(optarg);
@@ -1182,6 +1662,15 @@ int main(int argc, char **argv)
 		atoi(ro_port) : 0;
 	http_port_state = (web_port && strcmp(web_port, "0") != 0) ?
 		atoi(web_port) : 0;
+	upconverter_hz = upconverter;
+	if (logical_to_hardware_frequency(frequency, &tune_frequency) < 0) {
+		fprintf(stderr,
+			"Frequency %u Hz plus upconverter %u Hz exceeds 32-bit range.\n",
+			frequency, upconverter_hz);
+		exit(1);
+	}
+	if (upconverter_hz)
+		fprintf(stderr, "Upconverter offset: %u Hz\n", upconverter_hz);
 
 	if (!dev_given) {
 		dev_index = verbose_device_search("0");
@@ -1212,7 +1701,7 @@ int main(int argc, char **argv)
 
 	/* Set direct sampling */
 	if (direct_sampling)
-		verbose_direct_sampling(dev, 2);
+		verbose_direct_sampling(dev, direct_sampling);
 
 	/* Set the tuner error */
 	verbose_ppm_set(dev, ppm_error);
@@ -1223,9 +1712,13 @@ int main(int argc, char **argv)
 		fprintf(stderr, "WARNING: Failed to set sample rate.\n");
 
 	/* Set the frequency */
-	r = rtlsdr_set_center_freq(dev, frequency);
+	r = rtlsdr_set_center_freq(dev, tune_frequency);
 	if (r < 0)
 		fprintf(stderr, "WARNING: Failed to set center freq.\n");
+	else if (upconverter_hz)
+		fprintf(stderr,
+			"Tuned to %u Hz (relative %u Hz + upconverter %u Hz).\n",
+			tune_frequency, frequency, upconverter_hz);
 	else
 		fprintf(stderr, "Tuned to %u Hz.\n", frequency);
 

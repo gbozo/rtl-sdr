@@ -76,6 +76,8 @@ JSON/SSE/WebSocket API.*
   tuner gain/gain mode, RTL2832 digital AGC, direct sampling, PPM correction,
   and bias-T over HTTP,
   either from the bundled web page or from scripts/Python on a remote PC.
+  An optional upconverter offset (`-u <Hz>`) keeps tune requests relative to
+  the converter while exposing both relative and actual hardware frequencies.
   Live changes are pushed to the page over Server-Sent Events (`/api/events`);
   a WebSocket endpoint (`/api/ws`) is also available for bidirectional control.
 - **Thread-safe client lifecycle** — disconnected clients are reaped
@@ -98,7 +100,8 @@ JSON/SSE/WebSocket API.*
 | `-a <addr>` | Listen address | `127.0.0.1` |
 | `-p <port>` | Control + IQ listen port | `1234` |
 | `-r <port>` | Read-only IQ stream port; commands ignored; `0` disables | `1235` |
-| `-f <Hz>` | Center frequency to tune to | `100000000` |
+| `-f <Hz>` | Center frequency to tune to, relative to upconverter | `100000000` |
+| `-u <Hz>` | Upconverter offset; added to all tune requests (`-f`, rtl_tcp commands, HTTP API) | `0` |
 | `-g <dB>` | Tuner gain; `0` = automatic gain | `0` |
 | `-s <Hz>` | Sample rate | `2048000` |
 | `-d <index\|serial>` | Device index or serial number | `0` |
@@ -111,12 +114,49 @@ JSON/SSE/WebSocket API.*
 | `-n <slots>` | Ring buffer slots; rounded up to a power of two | `512` |
 | `-c <clients>` | Maximum concurrent clients (1–8) | `8` |
 | `-w <port>` | HTTP JSON/web control port; `0` disables | `8090` |
+| `-C <file>` | Read options from a key=value config file; CLI options override it | — |
 
 Example command matching the recommended production configuration:
 
 ```bash
 rtl_tcp -L 262144 -a 0.0.0.0 -p 1234 -b32 -n 1000 -g 0 -d 0 -P 999 -c 8 -D 2
 ```
+
+### Configuration file
+
+`rtl_tcp -C /etc/rtl_tcp.conf` (or `--config`) loads options from a simple
+`key=value` or `key value` file before parsing the command line, so command-line
+options override file values. Lines starting with `#` or `;` are comments.
+Frequency values accept the same `k`/`M`/`G` suffixes as `-f`.
+
+```ini
+# /etc/rtl_tcp.conf
+address = 0.0.0.0
+port = 1234
+readonly_port = 1235
+http_port = 8090
+frequency = 7100000
+upconverter = 125M
+sample_rate = 2048000
+gain = 0
+device = 0
+ppm = 999
+digital_agc = false
+bias_tee = false
+direct_sampling = 2
+buffers = 32
+transfer_buffer_length = 262144
+ring_slots = 1000
+max_clients = 8
+```
+
+Supported keys: `address`, `port`, `readonly_port`, `http_port`, `frequency`,
+`upconverter`, `sample_rate`, `gain` (dB), `device`, `ppm`, `digital_agc`,
+`bias_tee`, `direct_sampling` (`0`/`1`/`2` or boolean), `buffers`,
+`transfer_buffer_length`, `ring_slots`, and `max_clients`. Common aliases such
+as `addr`, `ro_port`, `web_port`, `freq`, `samplerate`, `dev`, `agc`, `slots`,
+and `clients` are also accepted. Invalid keys or values cause startup failure
+with a file/line error.
 
 Clients connecting to the read-only port (`-r`, default `1235`) receive the
 same RTL0 header and I/Q stream, but anything they send back is discarded:
@@ -169,6 +209,7 @@ live; it can be toggled off from the page.
 | `GET` | `/api/status` | — | Alias for `/api/settings` |
 | `GET` | `/api/<field>` | — | Single field object |
 | `GET` | `/api/ports` | — | Configured control, read-only IQ, and HTTP ports |
+| `GET` | `/api/actual_frequency` | — | Read-only actual hardware center frequency |
 | `POST` / `PUT` | `/api/settings` | Partial settings JSON object | Updated full settings object |
 | `POST` / `PUT` | `/api/<field>` | `{"value": ...}` or `{"<field>": ...}` | Updated full settings object |
 | `GET` | `/api/events` | — | `text/event-stream` SSE stream |
@@ -177,9 +218,16 @@ live; it can be toggled off from the page.
 
 #### Fields and JSON types
 
+When `-u <Hz>` is configured (or `upconverter` is set at runtime via the API/web
+page), `frequency` (including `-f`, rtl_tcp tune commands, and HTTP API writes)
+is the requested frequency relative to the upconverter; the hardware tunes to
+`frequency + upconverter`, reported as `actual_frequency`.
+
 | Field | Type | Units / values | Read | Write |
 |-------|------|----------------|------|-------|
-| `frequency` | integer | Hz, unsigned 32-bit | yes | yes |
+| `frequency` | integer | Hz, unsigned 32-bit, relative to `upconverter` | yes | yes |
+| `actual_frequency` | integer | Hz, hardware center frequency (`frequency + upconverter`) | yes | no |
+| `upconverter` | integer | Upconverter offset in Hz (`0` = none); changing it retunes the hardware to keep `frequency` unchanged | yes | yes |
 | `sample_rate` | integer | Hz, positive 32-bit | yes | yes |
 | `gain` | integer | Tenths of a dB (e.g. `297` = 29.7 dB) | yes | yes |
 | `gain_mode` | string | `"auto"` or `"manual"` (also accepts `0`/`1` or boolean) | yes | yes |
@@ -203,6 +251,8 @@ Response:
 {
   "ok": true,
   "frequency": 100000000,
+  "actual_frequency": 100000000,
+  "upconverter": 0,
   "sample_rate": 2048000,
   "gain": 0,
   "gain_mode": "auto",

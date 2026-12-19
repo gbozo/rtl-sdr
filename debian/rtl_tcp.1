@@ -27,7 +27,9 @@ via TCP/IP.
 .SH OPTIONS
 .IP "-a listen address"
 .IP "-p listen port (default: 1234)"
-.IP "-f frequency to tune to [Hz]"
+.IP "-f frequency to tune to [Hz], relative to upconverter"
+.IP "-u upconverter offset [Hz] (default: 0; added to all tune requests)"
+.IP "-C config file (key=value; CLI options override file)"
 .IP "-g gain (default: 0 for auto)"
 .IP "-s samplerate in Hz (default: 2048000 Hz)"
 .IP "-b number of buffers (default: 32, set by library)"
