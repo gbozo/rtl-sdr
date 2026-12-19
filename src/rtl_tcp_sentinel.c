@@ -44,6 +44,7 @@
 #define SENTINEL_PROXY_TIMEOUT 3
 
 static volatile sig_atomic_t do_exit = 0;
+static volatile sig_atomic_t reload_requested = 0;
 
 struct sentinel_instance {
 	char name[64];
@@ -61,6 +62,7 @@ struct sentinel_instance {
 };
 
 struct sentinel_config {
+	char config_path[512];
 	char address[128];
 	int http_port;
 	char rtl_tcp_bin[512];
@@ -79,7 +81,10 @@ struct http_result {
 
 static void sighandler(int signum)
 {
-	(void)signum;
+	if (signum == SIGHUP) {
+		reload_requested = 1;
+		return;
+	}
 	do_exit = 1;
 }
 
@@ -245,6 +250,7 @@ static int load_sentinel_config(const char *path, struct sentinel_config *cfg)
 	int cur = -1; /* -1 global, >=0 instance index */
 
 	memset(cfg, 0, sizeof(*cfg));
+	snprintf(cfg->config_path, sizeof(cfg->config_path), "%s", path);
 	snprintf(cfg->address, sizeof(cfg->address), "127.0.0.1");
 	cfg->http_port = 8090;
 	snprintf(cfg->rtl_tcp_bin, sizeof(cfg->rtl_tcp_bin), "rtl_tcp");
@@ -758,6 +764,440 @@ static int child_health(struct sentinel_instance *inst)
 	return 0;
 }
 
+static int create_listener(const char *addr, int port);
+static int json_append(char *buf, size_t size, size_t *off,
+		       const char *fmt, ...);
+static int json_append_escaped(char *buf, size_t size, size_t *off,
+			       const char *s);
+
+struct save_values {
+	int present;
+	uint32_t frequency;
+	uint32_t upconverter;
+	uint32_t sample_rate;
+	int gain;          /* tenths of a dB */
+	int gain_mode;     /* 0 auto, 1 manual */
+	int digital_agc;
+	int direct_sampling;
+	int ppm;
+	int bias_tee;
+};
+
+struct save_field {
+	const char *key;
+	char value[64];
+};
+
+static const char *json_field_value(const char *json, const char *key)
+{
+	char pat[128];
+	const char *p;
+	int n = snprintf(pat, sizeof(pat), "\"%s\":", key);
+
+	if (n < 0 || (size_t)n >= sizeof(pat))
+		return NULL;
+	p = strstr(json, pat);
+	if (!p)
+		return NULL;
+	p += n;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	return p;
+}
+
+static int json_field_long(const char *json, const char *key, long *out)
+{
+	const char *p = json_field_value(json, key);
+	char *end = NULL;
+	long v;
+
+	if (!p)
+		return -1;
+	errno = 0;
+	v = strtol(p, &end, 10);
+	if (end == p || errno == ERANGE)
+		return -1;
+	*out = v;
+	return 0;
+}
+
+static int json_field_bool(const char *json, const char *key, int *out)
+{
+	const char *p = json_field_value(json, key);
+
+	if (!p)
+		return -1;
+	if (strncmp(p, "true", 4) == 0) {
+		*out = 1;
+		return 0;
+	}
+	if (strncmp(p, "false", 5) == 0) {
+		*out = 0;
+		return 0;
+	}
+	return -1;
+}
+
+static int parse_live_settings(const char *json, struct save_values *v)
+{
+	long l;
+
+	if (json_field_long(json, "frequency", &l) < 0 ||
+	    l < 0 || l > 4294967295L)
+		return -1;
+	v->frequency = (uint32_t)l;
+	if (json_field_long(json, "upconverter", &l) < 0 ||
+	    l < 0 || l > 4294967295L)
+		return -1;
+	v->upconverter = (uint32_t)l;
+	if (json_field_long(json, "sample_rate", &l) < 0 ||
+	    l <= 0 || l > 4294967295L)
+		return -1;
+	v->sample_rate = (uint32_t)l;
+	if (json_field_long(json, "gain", &l) < 0)
+		return -1;
+	v->gain = (int)l;
+	{
+		const char *p = json_field_value(json, "gain_mode");
+		if (!p)
+			return -1;
+		if (strncmp(p, "\"manual\"", 8) == 0)
+			v->gain_mode = 1;
+		else if (strncmp(p, "\"auto\"", 6) == 0)
+			v->gain_mode = 0;
+		else
+			return -1;
+	}
+	if (json_field_bool(json, "digital_agc", &v->digital_agc) < 0)
+		return -1;
+	if (json_field_long(json, "direct_sampling", &l) < 0 ||
+	    l < 0 || l > 2)
+		return -1;
+	v->direct_sampling = (int)l;
+	if (json_field_long(json, "ppm", &l) < 0)
+		return -1;
+	v->ppm = (int)l;
+	if (json_field_bool(json, "bias_tee", &v->bias_tee) < 0)
+		return -1;
+	v->present = 1;
+	return 0;
+}
+
+static int build_save_fields(const struct save_values *v,
+			     struct save_field fields[8])
+{
+	int n = 0;
+
+	snprintf(fields[n].value, sizeof(fields[n].value), "%u",
+		 (unsigned)v->frequency);
+	fields[n++].key = "frequency";
+	snprintf(fields[n].value, sizeof(fields[n].value), "%u",
+		 (unsigned)v->upconverter);
+	fields[n++].key = "upconverter";
+	snprintf(fields[n].value, sizeof(fields[n].value), "%u",
+		 (unsigned)v->sample_rate);
+	fields[n++].key = "sample_rate";
+	if (v->gain_mode && v->gain != 0)
+		snprintf(fields[n].value, sizeof(fields[n].value), "%.1f",
+			 v->gain / 10.0);
+	else
+		snprintf(fields[n].value, sizeof(fields[n].value), "0");
+	fields[n++].key = "gain";
+	snprintf(fields[n].value, sizeof(fields[n].value), "%d", v->ppm);
+	fields[n++].key = "ppm";
+	snprintf(fields[n].value, sizeof(fields[n].value), "%s",
+		 v->digital_agc ? "true" : "false");
+	fields[n++].key = "digital_agc";
+	snprintf(fields[n].value, sizeof(fields[n].value), "%d",
+		 v->direct_sampling);
+	fields[n++].key = "direct_sampling";
+	snprintf(fields[n].value, sizeof(fields[n].value), "%s",
+		 v->bias_tee ? "true" : "false");
+	fields[n++].key = "bias_tee";
+	return n;
+}
+
+static int save_key_index(const char *key)
+{
+	static const char *keys[8] = {
+		"frequency", "upconverter", "sample_rate", "gain",
+		"ppm", "digital_agc", "direct_sampling", "bias_tee"
+	};
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		if (strcmp(key, keys[i]) == 0)
+			return i;
+	}
+	return -1;
+}
+
+static int config_line_key(const char *line, char *key, size_t keysz)
+{
+	char buf[2048];
+	char *p;
+	char *q;
+	char *eq;
+
+	snprintf(buf, sizeof(buf), "%s", line);
+	p = trim(buf);
+	if (*p == '\0' || *p == '#' || *p == ';' || *p == '[')
+		return -1;
+	eq = strchr(p, '=');
+	if (eq) {
+		*eq = '\0';
+	} else {
+		q = p;
+		while (*q && !isspace((unsigned char)*q))
+			q++;
+		*q = '\0';
+	}
+	p = trim(p);
+	if (*p == '\0')
+		return -1;
+	lower_key(p);
+	snprintf(key, keysz, "%s", p);
+	return 0;
+}
+
+static int write_save_fields(FILE *out, const struct save_field *fields,
+			     int nfields, int *written)
+{
+	int i;
+
+	for (i = 0; i < nfields; i++) {
+		if (written[i])
+			continue;
+		if (fprintf(out, "%s = %s\n", fields[i].key,
+			    fields[i].value) < 0)
+			return -1;
+		written[i] = 1;
+	}
+	return 0;
+}
+
+static int save_sentinel_config(struct sentinel_config *cfg,
+				const char *only_name,
+				char *errbuf, size_t errlen)
+{
+	struct save_values values[SENTINEL_MAX_INSTANCES];
+	struct save_field fields[SENTINEL_MAX_INSTANCES][8];
+	int nfields[SENTINEL_MAX_INSTANCES];
+	int i;
+	FILE *in = NULL;
+	FILE *out = NULL;
+	char line[2048];
+	char tmp_path[640];
+	int cur_idx = -1;
+	int written[8] = {0};
+	int only_idx = -1;
+	struct stat st;
+	mode_t mode = 0644;
+	int rc = -1;
+
+	memset(values, 0, sizeof(values));
+	memset(nfields, 0, sizeof(nfields));
+	if (errbuf && errlen)
+		errbuf[0] = '\0';
+	if (only_name) {
+		struct sentinel_instance *inst = find_instance(cfg, only_name);
+		if (!inst) {
+			if (errbuf && errlen)
+				snprintf(errbuf, errlen, "unknown instance");
+			return -1;
+		}
+		for (i = 0; i < cfg->instance_count; i++) {
+			if (&cfg->instances[i] == inst) {
+				only_idx = i;
+				break;
+			}
+		}
+	}
+	for (i = 0; i < cfg->instance_count; i++) {
+		struct sentinel_instance *inst = &cfg->instances[i];
+		struct http_result res;
+
+		if (only_idx >= 0 && i != only_idx)
+			continue;
+		if (!inst->enabled)
+			continue;
+		if (inst->pid <= 0) {
+			if (errbuf && errlen)
+				snprintf(errbuf, errlen, "instance %s is not running",
+					 inst->name);
+			return -1;
+		}
+		memset(&res, 0, sizeof(res));
+		if (proxy_request(inst->socket_path, "GET", "/api/settings",
+				  NULL, NULL, 0, &res) < 0 ||
+		    res.status != 200 || !res.body) {
+			if (res.body)
+				free_http_result(&res);
+			if (errbuf && errlen)
+				snprintf(errbuf, errlen,
+					 "instance %s settings unavailable",
+					 inst->name);
+			return -1;
+		}
+		if (parse_live_settings(res.body, &values[i]) < 0) {
+			free_http_result(&res);
+			if (errbuf && errlen)
+				snprintf(errbuf, errlen,
+					 "invalid settings from instance %s",
+					 inst->name);
+			return -1;
+		}
+		free_http_result(&res);
+		if (only_idx < 0 || i == only_idx)
+			nfields[i] = build_save_fields(&values[i], fields[i]);
+	}
+
+	if (stat(cfg->config_path, &st) == 0)
+		mode = st.st_mode & 0777;
+	{
+		int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld",
+				 cfg->config_path, (long)getpid());
+		if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+			if (errbuf && errlen)
+				snprintf(errbuf, errlen, "config path too long");
+			return -1;
+		}
+	}
+	in = fopen(cfg->config_path, "r");
+	if (!in) {
+		if (errbuf && errlen)
+			snprintf(errbuf, errlen, "failed to read config: %s",
+				 strerror(errno));
+		return -1;
+	}
+	out = fopen(tmp_path, "w");
+	if (!out) {
+		if (errbuf && errlen)
+			snprintf(errbuf, errlen, "failed to write temp config: %s",
+				 strerror(errno));
+		fclose(in);
+		return -1;
+	}
+
+	while (fgets(line, sizeof(line), in)) {
+		char original[2048];
+		char *p;
+
+		snprintf(original, sizeof(original), "%s", line);
+		p = trim(line);
+		if (*p == '[') {
+			char *close = strchr(p, ']');
+			char *name;
+			int next_idx = -1;
+
+			if (cur_idx >= 0 && values[cur_idx].present) {
+				if (write_save_fields(out, fields[cur_idx],
+						      nfields[cur_idx], written) < 0)
+					goto io_fail;
+			}
+			if (close) {
+				name = p + 1;
+				*close = '\0';
+				name = trim(name);
+				for (i = 0; i < cfg->instance_count; i++) {
+					if (strcmp(cfg->instances[i].name, name) == 0) {
+						next_idx = i;
+						break;
+					}
+				}
+			}
+			if (fputs(original, out) == EOF)
+				goto io_fail;
+			cur_idx = next_idx;
+			memset(written, 0, sizeof(written));
+			continue;
+		}
+		if (cur_idx >= 0 && values[cur_idx].present) {
+			char key[128];
+			int idx;
+
+			if (config_line_key(line, key, sizeof(key)) == 0 &&
+			    (idx = save_key_index(key)) >= 0) {
+				if (written[idx])
+					continue;
+				if (fprintf(out, "%s = %s\n", key,
+					    fields[cur_idx][idx].value) < 0)
+					goto io_fail;
+				written[idx] = 1;
+				continue;
+			}
+		}
+		if (fputs(original, out) == EOF)
+			goto io_fail;
+	}
+	if (ferror(in)) {
+		if (errbuf && errlen)
+			snprintf(errbuf, errlen, "failed to read config: %s",
+				 strerror(errno));
+		goto io_fail;
+	}
+	if (cur_idx >= 0 && values[cur_idx].present) {
+		if (write_save_fields(out, fields[cur_idx], nfields[cur_idx],
+				      written) < 0)
+			goto io_fail;
+	}
+	if (fflush(out) != 0 || fsync(fileno(out)) != 0)
+		goto io_fail;
+	if (fclose(out) != 0) {
+		out = NULL;
+		goto io_fail;
+	}
+	out = NULL;
+	fclose(in);
+	in = NULL;
+	chmod(tmp_path, mode);
+	if (rename(tmp_path, cfg->config_path) < 0) {
+		if (errbuf && errlen)
+			snprintf(errbuf, errlen, "failed to replace config: %s",
+				 strerror(errno));
+		unlink(tmp_path);
+		return -1;
+	}
+	return 0;
+
+io_fail:
+	if (errbuf && errlen && errbuf[0] == '\0')
+		snprintf(errbuf, errlen, "failed to save config: %s",
+			 strerror(errno));
+	if (out)
+		fclose(out);
+	if (in)
+		fclose(in);
+	unlink(tmp_path);
+	return rc;
+}
+
+static int build_saved_json(const struct sentinel_config *cfg,
+			    const char *only_name, char *buf, size_t bufsz,
+			    size_t *off)
+{
+	int i;
+	int first = 1;
+
+	if (json_append(buf, bufsz, off, "{\"ok\":true,\"config\":\"") < 0 ||
+	    json_append_escaped(buf, bufsz, off, cfg->config_path) < 0 ||
+	    json_append(buf, bufsz, off, "\",\"saved\":[") < 0)
+		return -1;
+	for (i = 0; i < cfg->instance_count; i++) {
+		if (!cfg->instances[i].enabled)
+			continue;
+		if (only_name && strcmp(cfg->instances[i].name, only_name) != 0)
+			continue;
+		if (json_append(buf, bufsz, off, "%s\"", first ? "" : ",") < 0 ||
+		    json_append_escaped(buf, bufsz, off,
+					cfg->instances[i].name) < 0 ||
+		    json_append(buf, bufsz, off, "\"") < 0)
+			return -1;
+		first = 0;
+	}
+	return json_append(buf, bufsz, off, "]}\n");
+}
+
 static int status_text(int status, const char **text)
 {
 	switch (status) {
@@ -937,7 +1377,113 @@ static int parse_request(int fd, char *method, size_t method_sz,
 	return 0;
 }
 
-static void handle_client(struct sentinel_config *cfg, int fd)
+static void terminate_instance(struct sentinel_instance *inst)
+{
+	time_t deadline;
+
+	if (!inst || inst->pid <= 0)
+		return;
+	kill(inst->pid, SIGTERM);
+	deadline = time(NULL) + 5;
+	for (;;) {
+		int status;
+		pid_t r = waitpid(inst->pid, &status, WNOHANG);
+		if (r == inst->pid) {
+			inst->pid = 0;
+			return;
+		}
+		if (time(NULL) >= deadline)
+			break;
+		usleep(100000);
+	}
+	kill(inst->pid, SIGKILL);
+	waitpid(inst->pid, NULL, 0);
+	inst->pid = 0;
+}
+
+static void free_config_child_confs(struct sentinel_config *cfg)
+{
+	int i;
+
+	for (i = 0; i < cfg->instance_count; i++)
+		free(cfg->instances[i].child_conf);
+}
+
+static int reload_sentinel_config(struct sentinel_config *cfg, int *listen_fd,
+				  char *errbuf, size_t errlen)
+{
+	struct sentinel_config next;
+	struct sentinel_config old;
+	int i, j;
+
+	if (errbuf && errlen)
+		errbuf[0] = '\0';
+	if (load_sentinel_config(cfg->config_path, &next) < 0) {
+		if (errbuf && errlen)
+			snprintf(errbuf, errlen, "failed to load config");
+		return -1;
+	}
+	if (strcmp(next.address, cfg->address) != 0 ||
+	    next.http_port != cfg->http_port) {
+		int fd = create_listener(next.address, next.http_port);
+		if (fd < 0) {
+			if (errbuf && errlen)
+				snprintf(errbuf, errlen,
+					 "failed to bind %s:%d",
+					 next.address, next.http_port);
+			free_config_child_confs(&next);
+			return -1;
+		}
+		close(*listen_fd);
+		*listen_fd = fd;
+	}
+	old = *cfg;
+	*cfg = next;
+
+	for (i = 0; i < old.instance_count; i++) {
+		struct sentinel_instance *oi = &old.instances[i];
+		int ni = -1;
+		int same = 0;
+
+		for (j = 0; j < cfg->instance_count; j++) {
+			if (strcmp(cfg->instances[j].name, oi->name) == 0) {
+				ni = j;
+				break;
+			}
+		}
+		if (ni >= 0) {
+			struct sentinel_instance *ninst = &cfg->instances[ni];
+			same = oi->enabled && ninst->enabled && oi->pid > 0 &&
+			       oi->child_conf_len == ninst->child_conf_len &&
+			       memcmp(oi->child_conf, ninst->child_conf,
+				      oi->child_conf_len) == 0 &&
+			       strcmp(oi->socket_path, ninst->socket_path) == 0 &&
+			       strcmp(oi->conf_path, ninst->conf_path) == 0;
+		}
+		if (same) {
+			cfg->instances[ni].pid = oi->pid;
+			oi->pid = 0;
+			free(oi->child_conf);
+			continue;
+		}
+		if (oi->pid > 0)
+			terminate_instance(oi);
+		unlink(oi->socket_path);
+		if (ni < 0 || !cfg->instances[ni].enabled)
+			unlink(oi->conf_path);
+		free(oi->child_conf);
+	}
+	for (j = 0; j < cfg->instance_count; j++) {
+		if (cfg->instances[j].enabled && cfg->instances[j].pid == 0)
+			spawn_instance(cfg, &cfg->instances[j]);
+	}
+	fprintf(stderr,
+		"rtl_tcp_sentinel: reloaded config (%d instances)\n",
+		cfg->instance_count);
+	return 0;
+}
+
+static void handle_client(struct sentinel_config *cfg, int *listen_fd, int fd)
 {
 	char method[16];
 	char path[512];
@@ -1072,6 +1618,71 @@ static void handle_client(struct sentinel_config *cfg, int fd)
 		return;
 	}
 
+	if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) &&
+	    (strcmp(path, "/api/reload") == 0 ||
+	     strcmp(path, "/api/config/reload") == 0)) {
+		char err[256];
+		char json[1024];
+		size_t off = 0;
+
+		if (reload_sentinel_config(cfg, listen_fd, err, sizeof(err)) < 0) {
+			char msg[512];
+			size_t moff = 0;
+			json_append(msg, sizeof(msg), &moff,
+				    "{\"ok\":false,\"error\":\"");
+			json_append_escaped(msg, sizeof(msg), &moff, err);
+			json_append(msg, sizeof(msg), &moff, "\"}\n");
+			send_json(fd, 500, msg);
+			return;
+		}
+		if (json_append(json, sizeof(json), &off,
+				"{\"ok\":true,\"reloaded\":true,\"instances\":%d,\"config\":\"",
+				cfg->instance_count) < 0 ||
+		    json_append_escaped(json, sizeof(json), &off,
+					cfg->config_path) < 0 ||
+		    json_append(json, sizeof(json), &off, "\"}\n") < 0) {
+			send_json(fd, 200, "{\"ok\":true,\"reloaded\":true}\n");
+			return;
+		}
+		send_json(fd, 200, json);
+		return;
+	}
+
+	if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) &&
+	    (strcmp(path, "/api/save") == 0 ||
+	     strcmp(path, "/api/config/save") == 0)) {
+		char err[256];
+		char *json = (char *)malloc(4096);
+		size_t off = 0;
+
+		if (!json) {
+			send_json(fd, 500, "{\"ok\":false,\"error\":\"out of memory\"}\n");
+			return;
+		}
+		if (save_sentinel_config(cfg, NULL, err, sizeof(err)) < 0) {
+			{
+				char msg[512];
+				/* Reuse JSON response builder safely */
+				size_t moff = 0;
+				json_append(msg, sizeof(msg), &moff,
+					    "{\"ok\":false,\"error\":\"");
+				json_append_escaped(msg, sizeof(msg), &moff, err);
+				json_append(msg, sizeof(msg), &moff, "\"}\n");
+				send_json(fd, 500, msg);
+			}
+			free(json);
+			return;
+		}
+		if (build_saved_json(cfg, NULL, json, 4096, &off) < 0) {
+			free(json);
+			send_json(fd, 500, "{\"ok\":false,\"error\":\"out of memory\"}\n");
+			return;
+		}
+		send_json(fd, 200, json);
+		free(json);
+		return;
+	}
+
 	if (strncmp(path, "/api/instances/", 15) == 0) {
 		const char *p = path + 15;
 		char name[64];
@@ -1091,6 +1702,36 @@ static void handle_client(struct sentinel_config *cfg, int fd)
 		inst = find_instance(cfg, name);
 		if (!inst) {
 			send_json(fd, 404, "{\"ok\":false,\"error\":\"unknown instance\"}\n");
+			return;
+		}
+		if (strcmp(rest, "save") == 0 &&
+		    (strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0)) {
+			char err[256];
+			char *json = (char *)malloc(4096);
+			size_t off = 0;
+
+			if (!json) {
+				send_json(fd, 500, "{\"ok\":false,\"error\":\"out of memory\"}\n");
+				return;
+			}
+			if (save_sentinel_config(cfg, name, err, sizeof(err)) < 0) {
+				char msg[512];
+				size_t moff = 0;
+				json_append(msg, sizeof(msg), &moff,
+					    "{\"ok\":false,\"error\":\"");
+				json_append_escaped(msg, sizeof(msg), &moff, err);
+				json_append(msg, sizeof(msg), &moff, "\"}\n");
+				send_json(fd, 500, msg);
+				free(json);
+				return;
+			}
+			if (build_saved_json(cfg, name, json, 4096, &off) < 0) {
+				free(json);
+				send_json(fd, 500, "{\"ok\":false,\"error\":\"out of memory\"}\n");
+				return;
+			}
+			send_json(fd, 200, json);
+			free(json);
 			return;
 		}
 		if (*rest == '\0' || strcmp(rest, "settings") == 0 ||
@@ -1279,6 +1920,7 @@ int main(int argc, char **argv)
 	sigemptyset(&sa.sa_mask);
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 
 	listen_fd = create_listener(cfg.address, cfg.http_port);
@@ -1300,6 +1942,15 @@ int main(int argc, char **argv)
 		time_t now = time(NULL);
 		int r;
 
+		if (reload_requested) {
+			char err[256];
+			reload_requested = 0;
+			if (reload_sentinel_config(&cfg, &listen_fd,
+						   err, sizeof(err)) < 0)
+				fprintf(stderr,
+					"rtl_tcp_sentinel: reload failed: %s\n",
+					err);
+		}
 		reap_children(&cfg, now);
 		if (do_exit)
 			break;
@@ -1312,7 +1963,7 @@ int main(int argc, char **argv)
 			int client = accept(listen_fd, NULL, NULL);
 			if (client >= 0) {
 				fcntl(client, F_SETFD, FD_CLOEXEC);
-				handle_client(&cfg, client);
+				handle_client(&cfg, &listen_fd, client);
 				close(client);
 			}
 		}
