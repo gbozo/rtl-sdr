@@ -9,9 +9,9 @@ permissions:
   packages: write
 
 jobs:
-  build:
+  linux-x86_64:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +41,12 @@ jobs:
           node-version: '22'
 
       - name: Configure with CMake
-        run: cmake -S . -B build -DBUILD_TESTING=ON -DENABLE_VKFFT=OFF
+        run: |
+          cmake -S . -B build -DBUILD_TESTING=ON -DENABLE_VKFFT=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/stage" \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
 
       - name: Build
         run: cmake --build build --parallel 4
@@ -58,31 +63,180 @@ jobs:
       - name: Node tests
         run: node stream_client/node/client.test.js
 
-      - name: Install
-        run: sudo cmake --install build
+      - name: Install to staging tree
+        run: cmake --install build --prefix "$PWD/stage"
 
-      - name: Verify library
-        run: ls -la /usr/local/lib/librtlsdr* /usr/local/bin/rtl_*
-
-      - name: Package artifacts
+      - name: Package distribution
         run: |
-          ARTIFACT_DIR="rtl-sdr-${{ github.ref_name }}-${{ matrix.compiler }}-linux"
-          mkdir -p "$ARTIFACT_DIR/lib" "$ARTIFACT_DIR/include" "$ARTIFACT_DIR/bin"
-          cp /usr/local/lib/librtlsdr*.so* "$ARTIFACT_DIR/lib/"
-          cp /usr/local/lib/librtlsdr.a "$ARTIFACT_DIR/lib/"
-          cp /usr/local/include/rtl-sdr*.h "$ARTIFACT_DIR/include/"
-          cp /usr/local/bin/rtl_* "$ARTIFACT_DIR/bin/"
-          tar czf "$ARTIFACT_DIR.tar.gz" "$ARTIFACT_DIR"
+          ARTIFACT="rtl-sdr-${GITHUB_REF_NAME}-linux-x86_64-${{ matrix.compiler }}.tar.gz"
+          scripts/package-release.sh stage "$ARTIFACT"
+          tar tzf "$ARTIFACT" | head -40
 
       - name: Upload release asset
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "${{ github.ref_name }}" "rtl-sdr-${{ github.ref_name }}-${{ matrix.compiler }}-linux.tar.gz" --clobber
+          gh release upload "${GITHUB_REF_NAME}" \
+            "rtl-sdr-${GITHUB_REF_NAME}-linux-x86_64-${{ matrix.compiler }}.tar.gz" --clobber
+
+  linux-arm:
+    name: Linux ARM (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: armhf
+            platform: linux/arm/v7
+          - arch: arm64
+            platform: linux/arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Build ${{ matrix.arch }} distribution in Debian container
+        run: |
+          docker run --rm --platform "${{ matrix.platform }}" \
+            -v "$PWD:/src" -w /src \
+            debian:bookworm-slim bash -c '
+              set -e
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                build-essential cmake libusb-1.0-0-dev pkg-config ca-certificates
+              cmake -S . -B build-${{ matrix.arch }} \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DBUILD_TESTING=OFF \
+                -DENABLE_VKFFT=OFF \
+                -DCMAKE_INSTALL_PREFIX=/src/stage-${{ matrix.arch }} \
+                -DCMAKE_INSTALL_RPATH="\$ORIGIN/../lib" \
+                -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+              cmake --build build-${{ matrix.arch }} --parallel 2
+              cmake --install build-${{ matrix.arch }}
+            '
+          sudo chown -R "$(id -u):$(id -g)" "build-${{ matrix.arch }}" "stage-${{ matrix.arch }}"
+
+      - name: Package distribution
+        run: |
+          ARTIFACT="rtl-sdr-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz"
+          scripts/package-release.sh "stage-${{ matrix.arch }}" "$ARTIFACT"
+          tar tzf "$ARTIFACT" | head -40
+
+      - name: Upload release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            "rtl-sdr-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz" --clobber
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install libusb pkg-config
+
+      - name: Configure with CMake
+        run: |
+          cmake -S . -B build -DBUILD_TESTING=ON -DENABLE_VKFFT=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/stage" \
+            -DCMAKE_INSTALL_RPATH='@loader_path/../lib' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+
+      - name: Build
+        run: cmake --build build --parallel 4
+
+      - name: Native tests before packaging
+        run: ctest --test-dir build --output-on-failure --timeout 60
+
+      - name: Install to staging tree
+        run: cmake --install build --prefix "$PWD/stage"
+
+      - name: Package distribution
+        run: |
+          ARTIFACT="rtl-sdr-${GITHUB_REF_NAME}-macos-${{ matrix.arch }}.tar.gz"
+          scripts/package-release.sh stage "$ARTIFACT"
+          tar tzf "$ARTIFACT" | head -40
+
+      - name: Upload release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            "rtl-sdr-${GITHUB_REF_NAME}-macos-${{ matrix.arch }}.tar.gz" --clobber
+
+  windows-x86_64:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-libusb
+            zip
+
+      - name: Build Windows distribution
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build-windows -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_VKFFT=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/stage-windows"
+          cmake --build build-windows --parallel 4
+          cmake --install build-windows
+          mkdir -p stage-windows/bin
+          cp /mingw64/bin/libusb-*.dll stage-windows/bin/ 2>/dev/null || true
+          cp /mingw64/bin/libwinpthread-*.dll stage-windows/bin/ 2>/dev/null || true
+          cp /mingw64/bin/libgcc_s_*.dll stage-windows/bin/ 2>/dev/null || true
+
+      - name: Package distribution
+        shell: msys2 {0}
+        run: |
+          ARTIFACT="rtl-sdr-${GITHUB_REF_NAME}-windows-x86_64.zip"
+          scripts/package-release.sh stage-windows "$ARTIFACT"
+          unzip -l "$ARTIFACT" | head -40
+
+      - name: Upload release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            "rtl-sdr-${GITHUB_REF_NAME}-windows-x86_64.zip" --clobber
 
   docker:
     runs-on: ubuntu-latest
-    needs: build
+    needs:
+      - linux-x86_64
+      - linux-arm
+      - macos
+      - windows-x86_64
 
     steps:
       - uses: actions/checkout@v4

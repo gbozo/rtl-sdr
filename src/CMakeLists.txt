@@ -31,6 +31,9 @@ set_target_properties(rtlsdr PROPERTIES DEFINE_SYMBOL "rtlsdr_EXPORTS")
 set_target_properties(rtlsdr PROPERTIES OUTPUT_NAME rtlsdr)
 set_target_properties(rtlsdr PROPERTIES SOVERSION 0)
 set_target_properties(rtlsdr PROPERTIES VERSION ${LIBVER})
+if(WIN32)
+    set_target_properties(rtlsdr PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
 generate_export_header(rtlsdr)
 
 ########################################################################
@@ -69,6 +72,12 @@ ENDIF(MSVC)
 ########################################################################
 # Setup libraries used in executables
 ########################################################################
+if(WIN32)
+    set(RTLSDR_LINK_TARGET rtlsdr_static)
+else()
+    set(RTLSDR_LINK_TARGET rtlsdr)
+endif()
+
 add_library(convenience_static STATIC
     convenience/convenience.c
 )
@@ -79,7 +88,7 @@ add_library(libgetopt_static STATIC
     getopt/getopt.c
 )
 target_link_libraries(convenience_static
-    rtlsdr
+    ${RTLSDR_LINK_TARGET}
 )
 endif()
 
@@ -88,7 +97,6 @@ endif()
 ########################################################################
 add_executable(rtl_sdr rtl_sdr.c)
 add_executable(rtl_tcp rtl_tcp.c rtl_tcp_http.c)
-add_executable(rtl_tcp_sentinel rtl_tcp_sentinel.c)
 add_executable(rtl_test rtl_test.c)
 add_executable(rtl_fm rtl_fm.c)
 add_executable(rtl_eeprom rtl_eeprom.c)
@@ -98,65 +106,74 @@ add_executable(rtl_biast rtl_biast.c)
 add_executable(rtl_list rtl_list.c)
 option(ENABLE_VKFFT "Enable VkFFT GPU-accelerated FFT backend" OFF)
 
-set(RTL_STREAM_SOURCES
-    rtl_stream.c
-    rtl_stream_server.c
-    rtl_stream_proto.c
-    rtl_dsp.c
-    rtl_ring.c
-)
+if(NOT WIN32)
+    add_executable(rtl_tcp_sentinel rtl_tcp_sentinel.c)
 
-if(ENABLE_VKFFT)
-    list(APPEND RTL_STREAM_SOURCES fft/fft_vkfft.c)
-    include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/Modules/RTLStreamVkFFT.cmake)
-else()
-    list(APPEND RTL_STREAM_SOURCES fft/fft_cpu.c)
+    set(RTL_STREAM_SOURCES
+        rtl_stream.c
+        rtl_stream_server.c
+        rtl_stream_proto.c
+        rtl_dsp.c
+        rtl_ring.c
+    )
+
+    if(ENABLE_VKFFT)
+        list(APPEND RTL_STREAM_SOURCES fft/fft_vkfft.c)
+        include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/Modules/RTLStreamVkFFT.cmake)
+    else()
+        list(APPEND RTL_STREAM_SOURCES fft/fft_cpu.c)
+    endif()
+    add_executable(rtl_stream ${RTL_STREAM_SOURCES})
+    target_link_libraries(rtl_stream rtlsdr_static ${LIBUSB_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT})
+    if(ENABLE_VKFFT)
+        target_link_libraries(rtl_stream rtl_stream_vkfft)
+        set_target_properties(rtl_stream PROPERTIES LINKER_LANGUAGE CXX)
+    endif()
+
+    set_target_properties(rtl_stream PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
 endif()
-add_executable(rtl_stream ${RTL_STREAM_SOURCES})
-target_link_libraries(rtl_stream rtlsdr_static ${LIBUSB_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT})
-if(ENABLE_VKFFT)
-    target_link_libraries(rtl_stream rtl_stream_vkfft)
-    set_target_properties(rtl_stream PROPERTIES LINKER_LANGUAGE CXX)
+
+set(INSTALL_TARGETS rtlsdr rtlsdr_static rtl_sdr rtl_tcp rtl_test rtl_fm rtl_eeprom rtl_adsb rtl_power rtl_biast rtl_list)
+if(NOT WIN32)
+    list(APPEND INSTALL_TARGETS rtl_tcp_sentinel rtl_stream)
 endif()
 
-set_target_properties(rtl_stream PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
-
-set(INSTALL_TARGETS rtlsdr rtlsdr_static rtl_sdr rtl_tcp rtl_tcp_sentinel rtl_test rtl_fm rtl_eeprom rtl_adsb rtl_power rtl_biast rtl_list rtl_stream)
-
-target_link_libraries(rtl_sdr rtlsdr convenience_static
+target_link_libraries(rtl_sdr ${RTLSDR_LINK_TARGET} convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
-target_link_libraries(rtl_tcp rtlsdr convenience_static
+target_link_libraries(rtl_tcp ${RTLSDR_LINK_TARGET} convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
-target_link_libraries(rtl_tcp_sentinel ${CMAKE_THREAD_LIBS_INIT})
-target_link_libraries(rtl_test rtlsdr convenience_static
+if(NOT WIN32)
+    target_link_libraries(rtl_tcp_sentinel ${CMAKE_THREAD_LIBS_INIT})
+endif()
+target_link_libraries(rtl_test ${RTLSDR_LINK_TARGET} convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
-target_link_libraries(rtl_fm rtlsdr convenience_static
+target_link_libraries(rtl_fm ${RTLSDR_LINK_TARGET} convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
-target_link_libraries(rtl_eeprom rtlsdr convenience_static
+target_link_libraries(rtl_eeprom ${RTLSDR_LINK_TARGET} convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
-target_link_libraries(rtl_adsb rtlsdr convenience_static
+target_link_libraries(rtl_adsb ${RTLSDR_LINK_TARGET} convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
-target_link_libraries(rtl_power rtlsdr convenience_static
+target_link_libraries(rtl_power ${RTLSDR_LINK_TARGET} convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
-target_link_libraries(rtl_biast rtlsdr convenience_static
+target_link_libraries(rtl_biast ${RTLSDR_LINK_TARGET} convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
-target_link_libraries(rtl_list rtlsdr convenience_static
+target_link_libraries(rtl_list ${RTLSDR_LINK_TARGET} convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
@@ -182,7 +199,6 @@ target_link_libraries(rtl_adsb libgetopt_static)
 target_link_libraries(rtl_power libgetopt_static)
 target_link_libraries(rtl_biast libgetopt_static)
 target_link_libraries(rtl_list libgetopt_static)
-target_link_libraries(rtl_stream libgetopt_static)
 set_property(TARGET rtl_sdr APPEND PROPERTY COMPILE_DEFINITIONS "rtlsdr_STATIC" )
 set_property(TARGET rtl_tcp APPEND PROPERTY COMPILE_DEFINITIONS "rtlsdr_STATIC" )
 set_property(TARGET rtl_test APPEND PROPERTY COMPILE_DEFINITIONS "rtlsdr_STATIC" )
@@ -192,17 +208,18 @@ set_property(TARGET rtl_adsb APPEND PROPERTY COMPILE_DEFINITIONS "rtlsdr_STATIC"
 set_property(TARGET rtl_power APPEND PROPERTY COMPILE_DEFINITIONS "rtlsdr_STATIC" )
 set_property(TARGET rtl_biast APPEND PROPERTY COMPILE_DEFINITIONS "rtlsdr_STATIC" )
 set_property(TARGET rtl_list APPEND PROPERTY COMPILE_DEFINITIONS "rtlsdr_STATIC" )
-set_property(TARGET rtl_stream APPEND PROPERTY COMPILE_DEFINITIONS "rtlsdr_STATIC" )
 endif()
 ########################################################################
 # Install built library files & utilities
 ########################################################################
 install(TARGETS rtlsdr EXPORT RTLSDR-export
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} # .so/.dylib file
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} # .dll on Windows
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} # import library on Windows
   )
 install(TARGETS rtlsdr_static EXPORT RTLSDR-export
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} # .so/.dylib file
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} # .a/.lib
   )
-install(TARGETS rtl_sdr rtl_tcp rtl_tcp_sentinel rtl_test rtl_fm rtl_eeprom rtl_adsb rtl_power rtl_biast rtl_list rtl_stream
-  DESTINATION ${CMAKE_INSTALL_BINDIR}
+install(TARGETS ${INSTALL_TARGETS}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   )

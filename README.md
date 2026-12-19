@@ -649,8 +649,32 @@ ctest --test-dir build-tests --output-on-failure --timeout 60
 ```
 
 `BUILD_TESTING` defaults to `OFF` for production-only C builds. CI covers
-Linux GCC/Clang and macOS Clang CPU builds, plus Linux ASan/UBSan and TSan
-jobs for native tests. Go and Node client tests run separately from CTest.
+Linux GCC/Clang, macOS Clang, and Windows MSYS2/MinGW64 CPU builds, plus Linux
+ASan/UBSan and TSan jobs for native tests. Go and Node client tests run
+separately from CTest.
+
+### Prebuilt release distributions
+
+The release workflow (`.github/workflows/build.yml`) builds and attaches
+driver + binaries archives to GitHub Releases for:
+
+| Archive target | Platforms | Contents |
+|----------------|-----------|----------|
+| `linux-x86_64-gcc` / `linux-x86_64-clang` | Linux x86_64 | `librtlsdr.so` + static lib, headers, all CLI tools, udev rules |
+| `linux-arm64` | Raspberry Pi OS/Debian arm64, Pi 3/4/5 64-bit | same Linux bundle |
+| `linux-armhf` | Raspberry Pi OS/Debian armhf, Pi 2/3/4/5 32-bit | same Linux bundle |
+| `macos-arm64` | Apple Silicon macOS | `librtlsdr.dylib` + static lib, headers, CLI tools |
+| `macos-x86_64` | Intel macOS | same macOS bundle |
+| `windows-x86_64` | Windows x86_64 (MSYS2/MinGW64 build) | `.exe` tools, `librtlsdr.dll` + import/static libs, headers, bundled `libusb`/winpthread runtime DLLs |
+
+Each archive extracts to a staging root with `bin/`, `lib/`, `include/`,
+`rtl-sdr.rules`, `README.md`, and `COPYING`; Linux/macOS binaries include a
+relative runtime library path (`$ORIGIN/../lib` or `@loader_path/../lib`) so
+the extracted folder works without installing to `/usr/local`. Linux/macOS
+still need the system `libusb-1.0` runtime installed (or use the Docker image);
+Windows includes the required MinGW runtime DLLs. `rtl_tcp_sentinel` and
+`rtl_stream` are Unix-only and are not built on Windows. Raspberry Pi builds
+use Debian bookworm glibc baseline; for older distros use the Docker image.
 
 ---
 

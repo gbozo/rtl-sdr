@@ -984,6 +984,28 @@ getopt (argc, argv, optstring)
 			   0);
 }
 
+int
+getopt_long (argc, argv, optstring, longopts, longind)
+     int argc;
+     char *const *argv;
+     const char *optstring;
+     const struct option *longopts;
+     int *longind;
+{
+  return _getopt_internal (argc, argv, optstring, longopts, longind, 0);
+}
+
+int
+getopt_long_only (argc, argv, optstring, longopts, longind)
+     int argc;
+     char *const *argv;
+     const char *optstring;
+     const struct option *longopts;
+     int *longind;
+{
+  return _getopt_internal (argc, argv, optstring, longopts, longind, 1);
+}
+
 #endif	/* Not ELIDE_CODE.  */
 
 #ifdef TEST
