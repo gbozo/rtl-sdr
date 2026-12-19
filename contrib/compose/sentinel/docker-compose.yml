@@ -1,0 +1,42 @@
+services:
+  rtl-tcp-sentinel:
+    image: ghcr.io/gbozo/rtl-sdr:latest
+    container_name: rtl-tcp-sentinel
+    restart: always
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    volumes:
+      # Writable so the web "Save to config" button can persist settings.
+      # Use :ro if you never want the container to modify rtl_tcp_sentinel.conf.
+      - ./rtl_tcp_sentinel.conf:/etc/rtl_tcp_sentinel.conf
+    ports:
+      - "1234:1234/tcp" # dongle0 control + IQ
+      - "1235:1235/tcp" # dongle0 read-only IQ
+      - "1244:1244/tcp" # dongle1 control + IQ
+      - "1245:1245/tcp" # dongle1 read-only IQ
+      - "8090:8090/tcp" # sentinel aggregated web/API/health
+    command: ["rtl_tcp_sentinel", "-C", "/etc/rtl_tcp_sentinel.conf"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Optional WebSDR (PA3FWM) example. Uncomment and replace the image/config
+  # path with your WebSDR container. On the Compose network, point WebSDR's
+  # rtl_tcp sources at:
+  #   rtl-tcp-sentinel:1234  (dongle0 control + IQ)
+  #   rtl-tcp-sentinel:1244  (dongle1 control + IQ)
+  # or use the read-only ports 1235 / 1245 for display-only consumers.
+  #
+  # websdr:
+  #   image: your-websdr-image:latest
+  #   container_name: websdr
+  #   restart: always
+  #   depends_on:
+  #     - rtl-tcp-sentinel
+  #   ports:
+  #     - "8080:8080/tcp"
+  #   volumes:
+  #     - ./websdr.conf:/etc/websdr.conf:ro

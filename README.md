@@ -11,6 +11,21 @@ RTL2832/RTL2838 based DVB-T USB dongles. It keeps the familiar `librtlsdr`
 API and command-line tools while pushing the driver toward modern multi-client
 and multi-channel SDR workflows.
 
+## 📚 Documentation
+
+- **[rtl_tcp guide](docs/rtl_tcp.md)** — full CLI/config/API reference, web
+  control screenshots, upconverter and health behavior, Unix control socket,
+  systemd, Docker Compose and old-Linux-via-Docker guidance.
+- **[rtl_tcp_sentinel guide](docs/rtl_tcp_sentinel.md)** — multi-dongle
+  supervisor, aggregated web control, config reference, screenshots, Docker
+  Compose + WebSDR (PA3FWM) example and systemd.
+- **[Docker Compose guide](docs/docker_compose.md)** — step-by-step recipe for
+  radio amateurs, single-dongle and two-dongle configurations, config files,
+  healthchecks, WebSDR and old-PC notes.
+- Ready-to-use Compose folders with config files:
+  [`contrib/compose/rtl_tcp/`](contrib/compose/rtl_tcp/) and
+  [`contrib/compose/sentinel/`](contrib/compose/sentinel/).
+
 ---
 
 ## ⭐ Multi-client `rtl_tcp` — share one dongle with up to 8 clients
@@ -95,6 +110,9 @@ JSON/SSE/WebSocket API.*
 
 ### Parameters
 
+See [`docs/rtl_tcp.md`](docs/rtl_tcp.md) for the complete option and
+configuration-file reference, examples, and Docker guidance.
+
 | Option | Meaning | Default |
 |--------|---------|---------|
 | `-a <addr>` | Listen address | `127.0.0.1` |
@@ -174,6 +192,23 @@ curl --unix-socket /run/rtl_tcp/dongle0.sock http://localhost/api/settings
 
 ### Multi-dongle sentinel
 
+![rtl_tcp_sentinel control page](docs/rtl_tcp_sentinel.png)
+
+*Built-in sentinel control page for multiple dongles — device list with index,
+serial, tuner, frequencies/upconverter, sample rate, AGC and clients, plus
+per-instance controls.*
+
+> **Full guide and configuration reference:** see
+> [`docs/rtl_tcp_sentinel.md`](docs/rtl_tcp_sentinel.md) for screenshots, all
+> sentinel/rtl_tcp config options, save/reload/health behavior, systemd, and a
+> complete two-dongle Docker Compose + WebSDR (PA3FWM) example. Ready-to-run
+> Compose files and example configs:
+> [`contrib/compose/sentinel/`](contrib/compose/sentinel/) and
+> [`contrib/compose/rtl_tcp/`](contrib/compose/rtl_tcp/), with a beginner-friendly
+> walkthrough in [`docs/docker_compose.md`](docs/docker_compose.md).
+> The guide also explains how old Linux distributions (for example Ubuntu 16)
+> can run current binaries via Docker.
+
 `rtl_tcp_sentinel` supervises multiple `rtl_tcp` processes from one
 multi-section configuration file and provides one aggregated web control/API.
 Each `[section]` becomes one instance with its own generated child config,
@@ -220,15 +255,26 @@ The sentinel exposes the aggregated UI on its `http_port`, e.g.
 | `GET/POST/PUT` | `/api/instances/<name>/settings` | Proxy to that instance's `/api/settings` |
 | `GET/POST/PUT` | `/api/instances/<name>/<field>` | Proxy to that instance's `/api/<field>` |
 | `GET` | `/api/instances/<name>/health` | Proxy to that instance's `/health` |
+| `POST/PUT` | `/api/instances/<name>/save` | Save that instance's current settings into the sentinel config file |
+| `POST/PUT` | `/api/save` (alias `/api/config/save`) | Save all enabled instances' current settings into the sentinel config file |
+| `POST/PUT` | `/api/reload` (alias `/api/config/reload`) | Reload the config file and apply changes to instances |
 
 Children get `http_port = 0` by default so only the sentinel owns the aggregate
 web port; set `http_port` explicitly in a section if you also want that child's
 own web UI. Each section may override `socket`/`control_socket`; otherwise
 `<socket_dir>/<name>.sock` is used. The sentinel restarts exited children after
-`restart_delay` seconds and terminates them on SIGINT/SIGTERM. This is a
+`restart_delay` seconds and terminates them on SIGINT/SIGTERM. Runtime controls
+can be persisted with the web **Save to config** button or `POST /api/save`;
+the sentinel rewrites the existing config file atomically while preserving
+other keys, comments, and global settings. Configuration can be reloaded at
+runtime with `kill -HUP <sentinel-pid>`, `systemctl reload` if configured with
+`ExecReload=/bin/kill -HUP $MAINPID`, the web **Reload config** button, or
+`POST /api/reload`. Unchanged running instances are kept; changed or removed
+instances are stopped and changed/new enabled instances are restarted. This is a
 prototype aggregation layer: it polls/proxies the child JSON API and does not
 proxy SSE/WebSocket streams. See
-[`contrib/rtl_tcp_sentinel.conf.example`](contrib/rtl_tcp_sentinel.conf.example).
+[`contrib/rtl_tcp_sentinel.conf.example`](contrib/rtl_tcp_sentinel.conf.example)
+and [`docs/rtl_tcp_sentinel.md`](docs/rtl_tcp_sentinel.md).
 
 Clients connecting to the read-only port (`-r`, default `1235`) receive the
 same RTL0 header and I/Q stream, but anything they send back is discarded:
@@ -242,6 +288,9 @@ between tuner mode, I-ADC, and Q-ADC at runtime; as with all tuner commands,
 this affects the shared dongle for all connected clients.
 
 ### JSON control API and built-in web UI
+
+Full API reference, health semantics, upconverter behavior, and examples:
+[`docs/rtl_tcp.md`](docs/rtl_tcp.md).
 
 `rtl_tcp` also starts a lightweight HTTP server on port `8090` by default
 (same listen address as `-a`; use `-w 0` to disable the TCP web server entirely,
@@ -538,64 +587,38 @@ docs for other platforms.
 
 ### `docker-compose.yml`
 
-The repo includes a ready-to-use [`docker-compose.yml`](docker-compose.yml).
-Save this as `docker-compose.yml` and run `docker compose up -d`:
+The repo root [`docker-compose.yml`](docker-compose.yml) runs one `rtl_tcp`
+container using [`contrib/compose/rtl_tcp/rtl_tcp.conf`](contrib/compose/rtl_tcp/rtl_tcp.conf)
+and includes a `/health` curl healthcheck.
 
-```yaml
-services:
-  rtl-tcp:
-    image: ghcr.io/gbozo/rtl-sdr:latest
-    container_name: rtl-tcp
-    restart: always
-    devices:
-      - /dev/bus/usb:/dev/bus/usb
-    ports:
-      - "1234:1234/tcp"
-      - "1235:1235/tcp"
-      - "8090:8090/tcp"
-    command:
-      - rtl_tcp
-      - -L
-      - "262144"
-      - -a
-      - 0.0.0.0
-      - -p
-      - "1234"
-      - -b32
-      - -n
-      - "1000"
-      - -g
-      - "0"
-      - -d
-      - "0"
-      - -P
-      - "999"
-      - -c
-      - "8"
-      - -D
-      - "2"
-```
+Ready-to-use folders:
 
-Start, inspect, and stop it with:
+- [`contrib/compose/rtl_tcp/`](contrib/compose/rtl_tcp/) — single dongle:
+  `docker-compose.yml` + `rtl_tcp.conf`
+- [`contrib/compose/sentinel/`](contrib/compose/sentinel/) — two dongles, one
+  aggregated web control: `docker-compose.yml` + `rtl_tcp_sentinel.conf`
+
+See the step-by-step guide for radio amateurs:
+[`docs/docker_compose.md`](docs/docker_compose.md). It explains which config
+values to edit (device, frequency, upconverter, ports), how to start/stop,
+healthchecks, WebSDR, and old Ubuntu/Debian hosts.
+
+Quick start from the repository root:
 
 ```bash
 docker compose pull
 docker compose up -d
-docker compose logs -f rtl-tcp
-docker compose down
+docker compose ps
+curl http://127.0.0.1:8090/health
 ```
 
 The container needs access to the USB bus (`/dev/bus/usb`). If you use very
 large USB transfers and the host has a tight usbfs limit, raise it on the
-host (the systemd example does this):
+host:
 
 ```bash
 echo 0 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb
 ```
-
-> Note: `-D` is a boolean flag that enables direct sampling input 2/Q. The
-> trailing `2` after `-D` matches the production service unit and is ignored by
-> `rtl_tcp` as a positional argument.
 
 Then point any rtl_tcp client at `<server-ip>:1234`, and open the control
 page/API at `http://<server-ip>:8090/`. Up to 8 clients can connect

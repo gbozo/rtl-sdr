@@ -1,0 +1,20 @@
+services:
+  rtl-tcp:
+    image: ghcr.io/gbozo/rtl-sdr:latest
+    container_name: rtl-tcp
+    restart: always
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    volumes:
+      - ./rtl_tcp.conf:/etc/rtl_tcp.conf:ro
+    ports:
+      - "1234:1234/tcp" # control + IQ
+      - "1235:1235/tcp" # read-only IQ
+      - "8090:8090/tcp" # web control / JSON API / health
+    command: ["rtl_tcp", "-C", "/etc/rtl_tcp.conf"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
