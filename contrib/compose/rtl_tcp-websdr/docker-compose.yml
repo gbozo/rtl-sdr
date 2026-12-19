@@ -9,7 +9,7 @@ services:
     depends_on:
       - rtl-tcp
     ports:
-      - "60023:60023/tcp"
+      - "8073:8073/tcp"
     entrypoint: ["/opt/websdr/entrypoint.sh"]
     volumes:
       - ./websdr:/opt/websdr
