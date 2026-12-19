@@ -14,7 +14,7 @@ There are two ready-to-use folders in this repository:
 |--------|-------------|-------------|
 | `contrib/compose/rtl_tcp/` | You have **one** RTL-SDR dongle | One page on port `8090` |
 | `contrib/compose/sentinel/` | You have **two or more** dongles and want one page for all of them | Aggregated page on port `8090` |
-| `contrib/compose/rtl_tcp-websdr/` | You have one dongle and want to run **PA3FWM WebSDR** in the same container image | `rtl_tcp` page on `8090`, WebSDR on `60023` |
+| `contrib/compose/rtl_tcp-websdr/` | You have one dongle and want to run **PA3FWM WebSDR** in the same container image | `rtl_tcp` page on `8090`, WebSDR on `8073` |
 
 Each folder contains both files you need:
 
@@ -291,14 +291,22 @@ an old machine:
    ```text
    websdr/
      entrypoint.sh
+     websdr.cfg.example
      websdr-dist11/
        websdr64
-       websdr.cfg
+       websdr.cfg        (copy websdr.cfg.example here and edit)
        cty.dat
        pub2/
        ...
      pub/
    ```
+
+   Copy `websdr.cfg.example` from the folder to
+   `websdr/websdr-dist11/websdr.cfg` and adjust hostname, email, band and
+   frequency for your station. The example is set up for port `8073`, the
+   read-only rtl_tcp source `!rtlsdr rtl-tcp:1235 3`, `samplerate 1536000`,
+   `centerfreq 1290` kHz, `progfreq 126290` kHz (126.290 MHz actual /
+   ~1.29 MHz displayed with the 125 MHz upconverter offset).
 
    The included `websdr/entrypoint.sh` is:
 
@@ -316,7 +324,7 @@ an old machine:
    working setup with `device = 3`, `frequency = 126289000`,
    `sample_rate = 1536000`, digital AGC enabled, and so on — change these to
    your station. The Compose file publishes `rtl_tcp` on `127.0.0.1` only
-   (`1234`, `5904→1235`, `8090`), while WebSDR's port `60023` is exposed:
+   (`1234`, `5904→1235`, `8090`), while WebSDR's port `8073` is exposed:
 
    ```yaml
    services:
@@ -327,7 +335,7 @@ an old machine:
        depends_on:
          - rtl-tcp
        ports:
-         - "60023:60023/tcp"
+         - "8073:8073/tcp"
        entrypoint: ["/opt/websdr/entrypoint.sh"]
        volumes:
          - ./websdr:/opt/websdr
@@ -380,7 +388,7 @@ an old machine:
    docker compose logs -f
    ```
 
-   Open `http://<radio-pc-ip>:60023/` for WebSDR and
+   Open `http://<radio-pc-ip>:8073/` for WebSDR and
    `http://127.0.0.1:8090/` (or via SSH tunnel) for `rtl_tcp` web control.
 
 Notes:
