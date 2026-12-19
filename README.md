@@ -114,6 +114,7 @@ JSON/SSE/WebSocket API.*
 | `-n <slots>` | Ring buffer slots; rounded up to a power of two | `512` |
 | `-c <clients>` | Maximum concurrent clients (1–8) | `8` |
 | `-w <port>` | HTTP JSON/web control port; `0` disables | `8090` |
+| `-S <path>` | Optional Unix-domain socket serving the same JSON/health API | disabled |
 | `-C <file>` | Read options from a key=value config file; CLI options override it | — |
 
 Example command matching the recommended production configuration:
@@ -150,13 +151,84 @@ ring_slots = 1000
 max_clients = 8
 ```
 
-Supported keys: `address`, `port`, `readonly_port`, `http_port`, `frequency`,
-`upconverter`, `sample_rate`, `gain` (dB), `device`, `ppm`, `digital_agc`,
-`bias_tee`, `direct_sampling` (`0`/`1`/`2` or boolean), `buffers`,
+Supported keys: `address`, `port`, `readonly_port`, `http_port`,
+`control_socket` (aliases `socket`, `unix_socket`), `frequency`, `upconverter`,
+`sample_rate`, `gain` (dB), `device`, `ppm`, `digital_agc`, `bias_tee`,
+`direct_sampling` (`0`/`1`/`2` or boolean), `buffers`,
 `transfer_buffer_length`, `ring_slots`, and `max_clients`. Common aliases such
 as `addr`, `ro_port`, `web_port`, `freq`, `samplerate`, `dev`, `agc`, `slots`,
 and `clients` are also accepted. Invalid keys or values cause startup failure
 with a file/line error.
+
+### Local control socket
+
+`-S /run/rtl_tcp/dongle0.sock` (or `control_socket = ...` in the config file)
+exposes the same HTTP JSON/SSE/WebSocket/health API over a Unix-domain socket,
+independent of the TCP web port. This lets a local supervisor control an
+instance even when `-w 0` disables its TCP web interface:
+
+```bash
+curl --unix-socket /run/rtl_tcp/dongle0.sock http://localhost/health
+curl --unix-socket /run/rtl_tcp/dongle0.sock http://localhost/api/settings
+```
+
+### Multi-dongle sentinel
+
+`rtl_tcp_sentinel` supervises multiple `rtl_tcp` processes from one
+multi-section configuration file and provides one aggregated web control/API.
+Each `[section]` becomes one instance with its own generated child config,
+Unix control socket, and restart management:
+
+```ini
+[global]
+address = 0.0.0.0
+http_port = 8090
+rtl_tcp = /usr/local/bin/rtl_tcp
+socket_dir = /run/rtl_tcp
+restart_delay = 2
+
+[dongle0]
+device = 0
+port = 1234
+readonly_port = 1235
+frequency = 7.1M
+upconverter = 125M
+gain = 0
+
+[dongle1]
+device = 1
+port = 1244
+readonly_port = 1245
+frequency = 14.2M
+upconverter = 125M
+gain = 0
+```
+
+Run with:
+
+```bash
+rtl_tcp_sentinel -C /etc/rtl_tcp_sentinel.conf
+```
+
+The sentinel exposes the aggregated UI on its `http_port`, e.g.
+`http://<server-ip>:8090/`, plus:
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/health` | `200` only when all enabled instances are healthy; `503` otherwise |
+| `GET` | `/api/instances` | All instances with health, PID, socket, and current settings |
+| `GET/POST/PUT` | `/api/instances/<name>/settings` | Proxy to that instance's `/api/settings` |
+| `GET/POST/PUT` | `/api/instances/<name>/<field>` | Proxy to that instance's `/api/<field>` |
+| `GET` | `/api/instances/<name>/health` | Proxy to that instance's `/health` |
+
+Children get `http_port = 0` by default so only the sentinel owns the aggregate
+web port; set `http_port` explicitly in a section if you also want that child's
+own web UI. Each section may override `socket`/`control_socket`; otherwise
+`<socket_dir>/<name>.sock` is used. The sentinel restarts exited children after
+`restart_delay` seconds and terminates them on SIGINT/SIGTERM. This is a
+prototype aggregation layer: it polls/proxies the child JSON API and does not
+proxy SSE/WebSocket streams. See
+[`contrib/rtl_tcp_sentinel.conf.example`](contrib/rtl_tcp_sentinel.conf.example).
 
 Clients connecting to the read-only port (`-r`, default `1235`) receive the
 same RTL0 header and I/Q stream, but anything they send back is discarded:
@@ -172,7 +244,9 @@ this affects the shared dongle for all connected clients.
 ### JSON control API and built-in web UI
 
 `rtl_tcp` also starts a lightweight HTTP server on port `8090` by default
-(same listen address as `-a`; use `-w 0` to disable it). Open:
+(same listen address as `-a`; use `-w 0` to disable the TCP web server entirely,
+including its `/health` endpoint; a `-S` Unix control socket, if configured, is
+started independently). Open:
 
 ```text
 http://<server-ip>:8090/
@@ -204,6 +278,7 @@ live; it can be toggled off from the page.
 
 | Method | Endpoint | Request body | Response |
 |--------|----------|--------------|----------|
+| `GET` | `/health` (alias `/api/health`) | — | `200` while initialized and USB capture is running; `503` before init, during shutdown, or if the dongle is unplugged/capture stops |
 | `GET` | `/` or `/index.html` | — | Built-in HTML control page |
 | `GET` | `/api/settings` | — | Full settings object |
 | `GET` | `/api/status` | — | Alias for `/api/settings` |
@@ -225,6 +300,9 @@ is the requested frequency relative to the upconverter; the hardware tunes to
 
 | Field | Type | Units / values | Read | Write |
 |-------|------|----------------|------|-------|
+| `device_index` | integer | Opened dongle index | yes | no |
+| `serial` | string | USB serial string | yes | no |
+| `listen_address` | string | Configured listen address for IQ/HTTP ports | yes | no |
 | `frequency` | integer | Hz, unsigned 32-bit, relative to `upconverter` | yes | yes |
 | `actual_frequency` | integer | Hz, hardware center frequency (`frequency + upconverter`) | yes | no |
 | `upconverter` | integer | Upconverter offset in Hz (`0` = none); changing it retunes the hardware to keep `frequency` unchanged | yes | yes |

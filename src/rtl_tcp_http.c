@@ -26,8 +26,10 @@
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -80,6 +82,8 @@ struct rtl_tcp_http_server {
 	int ws_count;
 	char last_settings[4096];
 	int have_last_settings;
+	int is_unix;
+	char unix_path[108];
 };
 
 struct json_value {
@@ -132,6 +136,28 @@ static int appendf(char *buf, size_t size, int *off, const char *fmt, ...)
 		return -1;
 	*off += n;
 	return 0;
+}
+
+static int appendf_json_string(char *buf, size_t size, int *off,
+			       const char *s)
+{
+	const unsigned char *p = (const unsigned char *)s;
+
+	if (appendf(buf, size, off, "\"") < 0)
+		return -1;
+	for (; *p; p++) {
+		if (*p == '"' || *p == '\\') {
+			if (appendf(buf, size, off, "\\%c", *p) < 0)
+				return -1;
+		} else if (*p < 0x20) {
+			if (appendf(buf, size, off, "\\u%04x", *p) < 0)
+				return -1;
+		} else {
+			if (appendf(buf, size, off, "%c", *p) < 0)
+				return -1;
+		}
+	}
+	return appendf(buf, size, off, "\"");
 }
 
 static int status_text(int status, const char **text)
@@ -250,7 +276,13 @@ static int build_settings_json(const struct rtl_tcp_http_ops *ops,
 		gain_count = HTTP_MAX_GAINS;
 
 	if (appendf(buf, bufsz, &off,
-		    "{\"ok\":true,\"frequency\":%u,\"actual_frequency\":%u,"
+		    "{\"ok\":true,\"device_index\":%d,\"serial\":",
+		    s.device_index) < 0 ||
+	    appendf_json_string(buf, bufsz, &off, s.serial) < 0 ||
+	    appendf(buf, bufsz, &off, ",\"listen_address\":") < 0 ||
+	    appendf_json_string(buf, bufsz, &off, s.listen_address) < 0 ||
+	    appendf(buf, bufsz, &off,
+		    ",\"frequency\":%u,\"actual_frequency\":%u,"
 		    "\"upconverter\":%u,\"sample_rate\":%u,"
 		    "\"gain\":%d,\"gain_mode\":\"%s\","
 		    "\"digital_agc\":%s,"
@@ -298,6 +330,26 @@ static int build_field_json(const struct rtl_tcp_http_ops *ops,
 	if (gain_count > HTTP_MAX_GAINS)
 		gain_count = HTTP_MAX_GAINS;
 
+	if (strcmp(field, "device_index") == 0)
+		return appendf(buf, bufsz, &off,
+			       "{\"ok\":true,\"device_index\":%d}\n",
+			       s.device_index);
+	if (strcmp(field, "serial") == 0) {
+		if (appendf(buf, bufsz, &off,
+			    "{\"ok\":true,\"serial\":") < 0 ||
+		    appendf_json_string(buf, bufsz, &off, s.serial) < 0 ||
+		    appendf(buf, bufsz, &off, "}\n") < 0)
+			return -1;
+		return 0;
+	}
+	if (strcmp(field, "listen_address") == 0) {
+		if (appendf(buf, bufsz, &off,
+			    "{\"ok\":true,\"listen_address\":") < 0 ||
+		    appendf_json_string(buf, bufsz, &off, s.listen_address) < 0 ||
+		    appendf(buf, bufsz, &off, "}\n") < 0)
+			return -1;
+		return 0;
+	}
 	if (strcmp(field, "frequency") == 0)
 		return appendf(buf, bufsz, &off,
 			       "{\"ok\":true,\"frequency\":%u}\n",
@@ -1492,6 +1544,18 @@ static int handle_client(struct rtl_tcp_http_server *srv, SOCKET sock)
 	}
 
 	if (strcmp(method, "GET") == 0) {
+		if (strcmp(path, "/health") == 0 ||
+		    strcmp(path, "/api/health") == 0) {
+			int ready = srv->ops.is_ready ?
+				srv->ops.is_ready(srv->ops.ctx) : 0;
+			if (ready)
+				send_json(sock, 200,
+					  "{\"ok\":true,\"status\":\"healthy\",\"dongle_initialized\":true}\n");
+			else
+				send_json(sock, 503,
+					  "{\"ok\":false,\"status\":\"unhealthy\",\"dongle_initialized\":false,\"error\":\"not ready\"}\n");
+			return 0;
+		}
 		if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
 			send_response(sock, 200, "text/html; charset=utf-8",
 				      RTL_TCP_INDEX_HTML,
@@ -1533,6 +1597,9 @@ static int handle_client(struct rtl_tcp_http_server *srv, SOCKET sock)
 		}
 		if (strcmp(path, "/api/gains") == 0 ||
 		    strcmp(path, "/api/tuner_type") == 0 ||
+		    strcmp(path, "/api/device_index") == 0 ||
+		    strcmp(path, "/api/serial") == 0 ||
+		    strcmp(path, "/api/listen_address") == 0 ||
 		    strcmp(path, "/api/actual_frequency") == 0 ||
 		    strcmp(path, "/api/clients") == 0 ||
 		    strcmp(path, "/api/max_clients") == 0 ||
@@ -1682,6 +1749,75 @@ static void *http_server_thread(void *arg)
 	return NULL;
 }
 
+static struct rtl_tcp_http_server *http_server_launch(
+	SOCKET sock,
+	const struct rtl_tcp_http_ops *ops,
+	volatile int *exit_flag,
+	int is_unix, const char *unix_path,
+	char *errbuf, size_t errbuf_len)
+{
+	struct rtl_tcp_http_server *srv;
+	int i;
+#ifdef _WIN32
+	u_long blockmode = 1;
+#else
+	int flags;
+#endif
+
+#ifdef _WIN32
+	ioctlsocket(sock, FIONBIO, &blockmode);
+#else
+	flags = fcntl(sock, F_GETFL, 0);
+	if (flags >= 0)
+		fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+#endif
+
+	srv = (struct rtl_tcp_http_server *)calloc(1, sizeof(*srv));
+	if (!srv) {
+		closesocket(sock);
+#ifndef _WIN32
+		if (is_unix && unix_path)
+			unlink(unix_path);
+#endif
+		if (errbuf && errbuf_len)
+			snprintf(errbuf, errbuf_len, "out of memory");
+		return NULL;
+	}
+	srv->sock = sock;
+	srv->ops = *ops;
+	srv->exit_flag = exit_flag;
+	srv->stop = 0;
+	srv->sse_count = 0;
+	srv->ws_count = 0;
+	srv->have_last_settings = 0;
+	srv->is_unix = is_unix;
+	if (is_unix && unix_path) {
+		snprintf(srv->unix_path, sizeof(srv->unix_path), "%s", unix_path);
+#ifndef _WIN32
+		fcntl(sock, F_SETFD, FD_CLOEXEC);
+#endif
+	}
+	for (i = 0; i < HTTP_MAX_SSE_CLIENTS; i++)
+		srv->sse[i].sock = SOCKET_INVALID;
+	for (i = 0; i < HTTP_MAX_WS_CLIENTS; i++) {
+		srv->ws[i].sock = SOCKET_INVALID;
+		srv->ws[i].rx_len = 0;
+	}
+	if (pthread_create(&srv->thread, NULL, http_server_thread, srv) != 0) {
+		closesocket(sock);
+#ifndef _WIN32
+		if (is_unix && unix_path)
+			unlink(unix_path);
+#endif
+		free(srv);
+		if (errbuf && errbuf_len)
+			snprintf(errbuf, errbuf_len, "failed to create HTTP thread");
+		return NULL;
+	}
+	srv->thread_started = 1;
+	return srv;
+}
+
 struct rtl_tcp_http_server *rtl_tcp_http_start(
 	const char *addr, const char *port,
 	const struct rtl_tcp_http_ops *ops,
@@ -1691,15 +1827,9 @@ struct rtl_tcp_http_server *rtl_tcp_http_start(
 	struct addrinfo hints;
 	struct addrinfo *ai = NULL;
 	struct addrinfo *rp;
-	struct rtl_tcp_http_server *srv;
 	SOCKET sock = SOCKET_INVALID;
 	int gai;
-	int i;
-#ifdef _WIN32
-	u_long blockmode = 1;
-#else
-	int flags;
-#endif
+	struct rtl_tcp_http_server *srv;
 
 	if (errbuf && errbuf_len)
 		errbuf[0] = '\0';
@@ -1736,45 +1866,87 @@ struct rtl_tcp_http_server *rtl_tcp_http_start(
 		return NULL;
 	}
 
-#ifdef _WIN32
-	ioctlsocket(sock, FIONBIO, &blockmode);
-#else
-	flags = fcntl(sock, F_GETFL, 0);
-	if (flags >= 0)
-		fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+#ifndef _WIN32
+	{
+		int flags = fcntl(sock, F_GETFD, 0);
+		if (flags >= 0)
+			fcntl(sock, F_SETFD, flags | FD_CLOEXEC);
+	}
 #endif
-
-	srv = (struct rtl_tcp_http_server *)calloc(1, sizeof(*srv));
-	if (!srv) {
-		closesocket(sock);
-		if (errbuf && errbuf_len)
-			snprintf(errbuf, errbuf_len, "out of memory");
-		return NULL;
-	}
-	srv->sock = sock;
-	srv->ops = *ops;
-	srv->exit_flag = exit_flag;
-	srv->stop = 0;
-	srv->sse_count = 0;
-	srv->ws_count = 0;
-	srv->have_last_settings = 0;
-	for (i = 0; i < HTTP_MAX_SSE_CLIENTS; i++)
-		srv->sse[i].sock = SOCKET_INVALID;
-	for (i = 0; i < HTTP_MAX_WS_CLIENTS; i++) {
-		srv->ws[i].sock = SOCKET_INVALID;
-		srv->ws[i].rx_len = 0;
-	}
-	if (pthread_create(&srv->thread, NULL, http_server_thread, srv) != 0) {
-		closesocket(sock);
-		free(srv);
-		if (errbuf && errbuf_len)
-			snprintf(errbuf, errbuf_len, "failed to create HTTP thread");
-		return NULL;
-	}
-	srv->thread_started = 1;
-	fprintf(stderr, "Web control: http://%s:%s/ (JSON API: /api/settings)\n",
-		addr, port);
+	srv = http_server_launch(sock, ops, exit_flag, 0, NULL,
+				 errbuf, errbuf_len);
+	if (srv)
+		fprintf(stderr, "Web control: http://%s:%s/ (JSON API: /api/settings)\n",
+			addr, port);
 	return srv;
+}
+
+struct rtl_tcp_http_server *rtl_tcp_http_start_unix(
+	const char *path,
+	const struct rtl_tcp_http_ops *ops,
+	volatile int *exit_flag,
+	char *errbuf, size_t errbuf_len)
+{
+	struct rtl_tcp_http_server *srv;
+	if (errbuf && errbuf_len)
+		errbuf[0] = '\0';
+#ifndef _WIN32
+	{
+		struct sockaddr_un sun;
+		struct stat st;
+		SOCKET sock;
+
+		if (!path || !*path) {
+			if (errbuf && errbuf_len)
+				snprintf(errbuf, errbuf_len, "empty socket path");
+			return NULL;
+		}
+		if (strlen(path) >= sizeof(sun.sun_path)) {
+			if (errbuf && errbuf_len)
+				snprintf(errbuf, errbuf_len, "socket path too long");
+			return NULL;
+		}
+		if (lstat(path, &st) == 0) {
+			if (!S_ISSOCK(st.st_mode)) {
+				if (errbuf && errbuf_len)
+					snprintf(errbuf, errbuf_len,
+						 "path exists and is not a socket");
+				return NULL;
+			}
+			unlink(path);
+		}
+		sock = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (sock == SOCKET_INVALID) {
+			if (errbuf && errbuf_len)
+				snprintf(errbuf, errbuf_len, "%s", strerror(errno));
+			return NULL;
+		}
+		memset(&sun, 0, sizeof(sun));
+		sun.sun_family = AF_UNIX;
+		snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", path);
+		if (bind(sock, (struct sockaddr *)&sun, sizeof(sun)) < 0 ||
+		    listen(sock, 8) < 0) {
+			int saved = errno;
+			closesocket(sock);
+			if (errbuf && errbuf_len)
+				snprintf(errbuf, errbuf_len, "%s", strerror(saved));
+			return NULL;
+		}
+		chmod(path, 0660);
+		srv = http_server_launch(sock, ops, exit_flag, 1, path,
+					 errbuf, errbuf_len);
+		if (srv)
+			fprintf(stderr, "Control socket: %s\n", path);
+		return srv;
+	}
+#else
+	(void)path;
+	(void)ops;
+	(void)exit_flag;
+	if (errbuf && errbuf_len)
+		snprintf(errbuf, errbuf_len, "unix sockets are not supported on Windows");
+	return NULL;
+#endif
 }
 
 void rtl_tcp_http_stop(struct rtl_tcp_http_server *srv)
@@ -1795,5 +1967,9 @@ void rtl_tcp_http_stop(struct rtl_tcp_http_server *srv)
 			closesocket(srv->ws[i].sock);
 	}
 	closesocket(srv->sock);
+#ifndef _WIN32
+	if (srv->is_unix && srv->unix_path[0])
+		unlink(srv->unix_path);
+#endif
 	free(srv);
 }

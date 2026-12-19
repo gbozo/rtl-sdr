@@ -201,6 +201,10 @@ static int control_port_state = 1234;
 static int readonly_port_state = 1235;
 static int http_port_state = 8090;
 static uint32_t upconverter_hz = 0;
+static int device_index_state = -1;
+static char device_serial_state[256] = "";
+static char listen_address_state[128] = "127.0.0.1";
+static atomic_int ready_state = 0;
 
 static pthread_cond_t data_cond;
 static pthread_mutex_t data_mutex;
@@ -716,6 +720,10 @@ static void http_get_settings(void *ctx, struct rtl_tcp_settings *s,
 
 	(void)ctx;
 	pthread_mutex_lock(&dev_mutex);
+	s->device_index = device_index_state;
+	snprintf(s->serial, sizeof(s->serial), "%s", device_serial_state);
+	snprintf(s->listen_address, sizeof(s->listen_address), "%s",
+		 listen_address_state);
 	s->actual_frequency = rtlsdr_get_center_freq(dev);
 	s->frequency = hardware_to_logical_frequency(s->actual_frequency);
 	s->upconverter = upconverter_hz;
@@ -852,6 +860,12 @@ static int http_set_bias_tee(void *ctx, int on)
 	return r;
 }
 
+static int http_is_ready(void *ctx)
+{
+	(void)ctx;
+	return atomic_load(&ready_state) && !do_exit;
+}
+
 static int http_set_upconverter(void *ctx, uint32_t upconverter)
 {
 	uint32_t old_upconverter;
@@ -893,7 +907,8 @@ static const struct rtl_tcp_http_ops http_ops = {
 	http_set_direct_sampling,
 	http_set_ppm,
 	http_set_bias_tee,
-	http_set_upconverter
+	http_set_upconverter,
+	http_is_ready
 };
 
 /* ======================================================================
@@ -1086,7 +1101,14 @@ struct async_config {
 static void *async_reader_thread(void *arg)
 {
 	struct async_config *cfg = (struct async_config *)arg;
-	rtlsdr_read_async(dev, rtlsdr_callback, NULL, cfg->num, cfg->len);
+	int r = rtlsdr_read_async(dev, rtlsdr_callback, NULL,
+				  cfg->num, cfg->len);
+
+	atomic_store(&ready_state, 0);
+	if (!do_exit)
+		fprintf(stderr,
+			"WARNING: USB capture stopped (%d); health is now unhealthy.\n",
+			r);
 	return NULL;
 }
 
@@ -1221,6 +1243,7 @@ static char *extract_config_path(int argc, char **argv)
 static int load_config_file(const char *path,
 			    const char **addr, const char **port,
 			    const char **ro_port, const char **web_port,
+			    const char **control_socket,
 			    uint32_t *frequency, uint32_t *upconverter,
 			    uint32_t *samp_rate, int *gain,
 			    int *dev_index, int *dev_given,
@@ -1330,6 +1353,16 @@ static int load_config_file(const char *path,
 				return -1;
 			}
 			*web_port = strdup(value);
+		} else if (strcmp(key, "control_socket") == 0 ||
+			   strcmp(key, "unix_socket") == 0 ||
+			   strcmp(key, "socket") == 0) {
+			if (strlen(value) >= 108) {
+				fprintf(stderr, "%s:%d: control_socket path too long\n",
+					path, line_no);
+				fclose(f);
+				return -1;
+			}
+			*control_socket = strdup(value);
 		} else if (strcmp(key, "frequency") == 0 ||
 			   strcmp(key, "freq") == 0) {
 			if (parse_u32_frequency(value, &uv) < 0) {
@@ -1495,6 +1528,7 @@ void usage(void)
 	printf("\t[-c max clients (default: %d)]\n", DEFAULT_MAX_CLIENTS);
 	printf("\t[-w HTTP control port (default: %s, 0 disables)]\n",
 	       DEFAULT_HTTP_PORT_STR);
+	printf("\t[-S control socket path (Unix-domain JSON/health API)]\n");
 	printf("\t[-C config file (key=value; CLI options override file)]\n");
 	exit(1);
 }
@@ -1510,7 +1544,9 @@ int main(int argc, char **argv)
 	const char *port = DEFAULT_PORT_STR;
 	const char *ro_port = DEFAULT_RO_PORT_STR;
 	const char *web_port = DEFAULT_HTTP_PORT_STR;
+	const char *control_socket = NULL;
 	struct rtl_tcp_http_server *http_server = NULL;
+	struct rtl_tcp_http_server *unix_http_server = NULL;
 	uint32_t frequency = 100000000, samp_rate = DEFAULT_SAMPLE_RATE_HZ;
 	uint32_t upconverter = 0;
 	uint32_t tune_frequency = 0;
@@ -1561,6 +1597,7 @@ int main(int argc, char **argv)
 		if (config_path &&
 		    load_config_file(config_path,
 				     &addr, &port, &ro_port, &web_port,
+				     &control_socket,
 				     &frequency, &upconverter, &samp_rate,
 				     &gain, &dev_index, &dev_given,
 				     &ppm_error, &enable_digital_agc,
@@ -1570,7 +1607,7 @@ int main(int argc, char **argv)
 			exit(1);
 	}
 
-	while ((opt = getopt(argc, argv, "a:p:r:f:u:g:s:b:L:n:d:P:TADc:w:C:")) != -1) {
+	while ((opt = getopt(argc, argv, "a:p:r:f:u:g:s:b:L:n:d:P:TADc:w:S:C:")) != -1) {
 		switch (opt) {
 		case 'd':
 			dev_index = verbose_device_search(optarg);
@@ -1648,6 +1685,9 @@ int main(int argc, char **argv)
 		case 'w':
 			web_port = strdup(optarg);
 			break;
+		case 'S':
+			control_socket = strdup(optarg);
+			break;
 		default:
 			usage();
 			break;
@@ -1663,6 +1703,7 @@ int main(int argc, char **argv)
 	http_port_state = (web_port && strcmp(web_port, "0") != 0) ?
 		atoi(web_port) : 0;
 	upconverter_hz = upconverter;
+	snprintf(listen_address_state, sizeof(listen_address_state), "%s", addr);
 	if (logical_to_hardware_frequency(frequency, &tune_frequency) < 0) {
 		fprintf(stderr,
 			"Frequency %u Hz plus upconverter %u Hz exceeds 32-bit range.\n",
@@ -1685,6 +1726,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Failed to open rtlsdr device #%d.\n", dev_index);
 		exit(1);
 	}
+	device_index_state = dev_index;
+	if (rtlsdr_get_usb_strings(dev, NULL, NULL, device_serial_state) < 0)
+		device_serial_state[0] = '\0';
 
 #ifndef _WIN32
 	sigact.sa_handler = sighandler;
@@ -1889,15 +1933,31 @@ int main(int argc, char **argv)
 			fprintf(stderr, "WARNING: failed to start web control on %s:%s: %s\n",
 				addr, web_port, http_err);
 	}
+	if (control_socket && *control_socket) {
+		char sock_err[256];
+		unix_http_server = rtl_tcp_http_start_unix(
+			control_socket, &http_ops, &do_exit,
+			sock_err, sizeof(sock_err));
+		if (!unix_http_server)
+			fprintf(stderr, "WARNING: failed to start control socket %s: %s\n",
+				control_socket, sock_err);
+	}
 
 	/* Start the reaper thread for cleaning up dead clients */
 	pthread_create(&reaper_tid, NULL, reaper_thread, NULL);
 
 	/* Start async USB reading in a separate thread so we can accept connections */
 	pthread_t async_thread;
+	int async_started = 0;
 	async_cfg.num = buf_num;
 	async_cfg.len = xfer_buf_len;
-	pthread_create(&async_thread, NULL, async_reader_thread, &async_cfg);
+	atomic_store(&ready_state, 1);
+	if (pthread_create(&async_thread, NULL, async_reader_thread, &async_cfg) == 0) {
+		async_started = 1;
+	} else {
+		atomic_store(&ready_state, 0);
+		fprintf(stderr, "WARNING: Failed to start async USB reader thread.\n");
+	}
 
 	/* Accept loop: continuously accept new clients */
 	while (!do_exit) {
@@ -1946,12 +2006,18 @@ int main(int argc, char **argv)
 	}
 
 	/* Shutdown: cancel async reading */
+	atomic_store(&ready_state, 0);
 	rtlsdr_cancel_async(dev);
-	pthread_join(async_thread, NULL);
+	if (async_started)
+		pthread_join(async_thread, NULL);
 
 	if (http_server) {
 		rtl_tcp_http_stop(http_server);
 		http_server = NULL;
+	}
+	if (unix_http_server) {
+		rtl_tcp_http_stop(unix_http_server);
+		unix_http_server = NULL;
 	}
 
 	/* Disconnect all clients */

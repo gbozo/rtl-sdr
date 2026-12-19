@@ -88,6 +88,7 @@ endif()
 ########################################################################
 add_executable(rtl_sdr rtl_sdr.c)
 add_executable(rtl_tcp rtl_tcp.c rtl_tcp_http.c)
+add_executable(rtl_tcp_sentinel rtl_tcp_sentinel.c)
 add_executable(rtl_test rtl_test.c)
 add_executable(rtl_fm rtl_fm.c)
 add_executable(rtl_eeprom rtl_eeprom.c)
@@ -120,7 +121,7 @@ endif()
 
 set_target_properties(rtl_stream PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
 
-set(INSTALL_TARGETS rtlsdr rtlsdr_static rtl_sdr rtl_tcp rtl_test rtl_fm rtl_eeprom rtl_adsb rtl_power rtl_biast rtl_list rtl_stream)
+set(INSTALL_TARGETS rtlsdr rtlsdr_static rtl_sdr rtl_tcp rtl_tcp_sentinel rtl_test rtl_fm rtl_eeprom rtl_adsb rtl_power rtl_biast rtl_list rtl_stream)
 
 target_link_libraries(rtl_sdr rtlsdr convenience_static
     ${LIBUSB_LIBRARIES}
@@ -130,6 +131,7 @@ target_link_libraries(rtl_tcp rtlsdr convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
+target_link_libraries(rtl_tcp_sentinel ${CMAKE_THREAD_LIBS_INIT})
 target_link_libraries(rtl_test rtlsdr convenience_static
     ${LIBUSB_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
@@ -201,6 +203,6 @@ install(TARGETS rtlsdr EXPORT RTLSDR-export
 install(TARGETS rtlsdr_static EXPORT RTLSDR-export
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} # .so/.dylib file
   )
-install(TARGETS rtl_sdr rtl_tcp rtl_test rtl_fm rtl_eeprom rtl_adsb rtl_power rtl_biast rtl_list rtl_stream
+install(TARGETS rtl_sdr rtl_tcp rtl_tcp_sentinel rtl_test rtl_fm rtl_eeprom rtl_adsb rtl_power rtl_biast rtl_list rtl_stream
   DESTINATION ${CMAKE_INSTALL_BINDIR}
   )

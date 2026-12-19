@@ -14,6 +14,9 @@
 #include <stdint.h>
 
 struct rtl_tcp_settings {
+	int device_index;          /* opened device index (-1 if unknown) */
+	char serial[256];          /* USB serial string (empty if unavailable) */
+	char listen_address[128];  /* configured listen address for IQ/HTTP ports */
 	uint32_t frequency;        /* requested frequency, relative to upconverter */
 	uint32_t actual_frequency; /* hardware center frequency = frequency + upconverter */
 	uint32_t upconverter;      /* configured upconverter offset in Hz (0 = none) */
@@ -45,12 +48,19 @@ struct rtl_tcp_http_ops {
 	int (*set_ppm)(void *ctx, int ppm);
 	int (*set_bias_tee)(void *ctx, int on);
 	int (*set_upconverter)(void *ctx, uint32_t upconverter);
+	int (*is_ready)(void *ctx);
 };
 
 struct rtl_tcp_http_server;
 
 struct rtl_tcp_http_server *rtl_tcp_http_start(
 	const char *addr, const char *port,
+	const struct rtl_tcp_http_ops *ops,
+	volatile int *exit_flag,
+	char *errbuf, size_t errbuf_len);
+
+struct rtl_tcp_http_server *rtl_tcp_http_start_unix(
+	const char *path,
 	const struct rtl_tcp_http_ops *ops,
 	volatile int *exit_flag,
 	char *errbuf, size_t errbuf_len);
