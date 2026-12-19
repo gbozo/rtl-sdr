@@ -1,0 +1,49 @@
+services:
+  websdr:
+    # PA3FWM WebSDR runs in the same rtl-sdr image: its runtime libraries
+    # (including FFTW/ALSA and bundled legacy crypto/png libs) are included.
+    # The WebSDR binary/files are supplied through the ./websdr bind mount.
+    image: ghcr.io/gbozo/rtl-sdr:latest
+    container_name: websdr-paw3fm
+    restart: always
+    depends_on:
+      - rtl-tcp
+    ports:
+      - "60023:60023/tcp"
+    entrypoint: ["/opt/websdr/entrypoint.sh"]
+    volumes:
+      - ./websdr:/opt/websdr
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+
+  rtl-tcp:
+    image: ghcr.io/gbozo/rtl-sdr:latest
+    container_name: rtl-tcp
+    restart: always
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    volumes:
+      - ./rtl_tcp.conf:/etc/rtl_tcp.conf:ro
+    ports:
+      - "127.0.0.1:1234:1234/tcp" # control + IQ (local host / WebSDR)
+      - "127.0.0.1:5904:1235/tcp" # read-only IQ mapped to host 5904
+      - "127.0.0.1:8090:8090/tcp" # web control / API / health
+    command: ["rtl_tcp", "-C", "/etc/rtl_tcp.conf"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    # Usually NOT needed if the host usbfs memory limit is raised:
+    #   echo 0 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb
+    # Uncomment only if your host requires it.
+    # privileged: true
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"

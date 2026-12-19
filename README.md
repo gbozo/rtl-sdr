@@ -23,8 +23,10 @@ and multi-channel SDR workflows.
   radio amateurs, single-dongle and two-dongle configurations, config files,
   healthchecks, WebSDR and old-PC notes.
 - Ready-to-use Compose folders with config files:
-  [`contrib/compose/rtl_tcp/`](contrib/compose/rtl_tcp/) and
-  [`contrib/compose/sentinel/`](contrib/compose/sentinel/).
+  [`contrib/compose/rtl_tcp/`](contrib/compose/rtl_tcp/),
+  [`contrib/compose/sentinel/`](contrib/compose/sentinel/), and
+  [`contrib/compose/rtl_tcp-websdr/`](contrib/compose/rtl_tcp-websdr/)
+  (PA3FWM WebSDR runs in the same container image on old hardware).
 
 ---
 

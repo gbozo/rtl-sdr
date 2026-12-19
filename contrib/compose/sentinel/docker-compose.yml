@@ -23,20 +23,27 @@ services:
       retries: 3
       start_period: 20s
 
-  # Optional WebSDR (PA3FWM) example. Uncomment and replace the image/config
-  # path with your WebSDR container. On the Compose network, point WebSDR's
-  # rtl_tcp sources at:
+  # Optional PA3FWM WebSDR service using the SAME rtl-sdr image (which
+  # includes the runtime libraries websdr64 needs). Put entrypoint.sh,
+  # websdr-dist11/ and pub/ in ./websdr/ beside this Compose file. On the
+  # Compose network, point WebSDR's rtl_tcp sources at:
   #   rtl-tcp-sentinel:1234  (dongle0 control + IQ)
   #   rtl-tcp-sentinel:1244  (dongle1 control + IQ)
   # or use the read-only ports 1235 / 1245 for display-only consumers.
   #
   # websdr:
-  #   image: your-websdr-image:latest
-  #   container_name: websdr
+  #   image: ghcr.io/gbozo/rtl-sdr:latest
+  #   container_name: websdr-paw3fm
   #   restart: always
   #   depends_on:
   #     - rtl-tcp-sentinel
   #   ports:
-  #     - "8080:8080/tcp"
+  #     - "60023:60023/tcp"
+  #   entrypoint: ["/opt/websdr/entrypoint.sh"]
   #   volumes:
-  #     - ./websdr.conf:/etc/websdr.conf:ro
+  #     - ./websdr:/opt/websdr
+  #   logging:
+  #     driver: "json-file"
+  #     options:
+  #       max-file: "5"
+  #       max-size: "10m"

@@ -399,11 +399,14 @@ docker compose down
 ```
 
 A beginner-friendly Compose walkthrough (including config editing, healthchecks,
-old-PC Docker installation and troubleshooting) is in
-[`docs/docker_compose.md`](docker_compose.md). The ready-to-run files are
+PA3FWM WebSDR in the same container image, old-PC Docker installation and
+troubleshooting) is in [`docs/docker_compose.md`](docker_compose.md). The
+ready-to-run files are
 [`contrib/compose/sentinel/docker-compose.yml`](../contrib/compose/sentinel/docker-compose.yml)
 and
 [`contrib/compose/sentinel/rtl_tcp_sentinel.conf`](../contrib/compose/sentinel/rtl_tcp_sentinel.conf).
+The optional sentinel Compose WebSDR block uses the same image and mount
+pattern as [`contrib/compose/rtl_tcp-websdr/`](../contrib/compose/rtl_tcp-websdr/).
 
 ## Old Linux distributions: run inside Docker
 

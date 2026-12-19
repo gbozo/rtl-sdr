@@ -418,7 +418,9 @@ Notes:
 - Mount the config `:ro` if you want it read-only; `rtl_tcp` does not write its
   config file. Use the sentinel if you want **Save to config** support.
 - Ready-to-use files are provided in
-  [`contrib/compose/rtl_tcp/`](../contrib/compose/rtl_tcp/), and a
+  [`contrib/compose/rtl_tcp/`](../contrib/compose/rtl_tcp/) and, for running
+  PA3FWM WebSDR in the same container image, in
+  [`contrib/compose/rtl_tcp-websdr/`](../contrib/compose/rtl_tcp-websdr/). A
   beginner-friendly walkthrough is in
   [`docs/docker_compose.md`](docker_compose.md).
 

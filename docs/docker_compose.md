@@ -14,6 +14,7 @@ There are two ready-to-use folders in this repository:
 |--------|-------------|-------------|
 | `contrib/compose/rtl_tcp/` | You have **one** RTL-SDR dongle | One page on port `8090` |
 | `contrib/compose/sentinel/` | You have **two or more** dongles and want one page for all of them | Aggregated page on port `8090` |
+| `contrib/compose/rtl_tcp-websdr/` | You have one dongle and want to run **PA3FWM WebSDR** in the same container image | `rtl_tcp` page on `8090`, WebSDR on `60023` |
 
 Each folder contains both files you need:
 
@@ -25,6 +26,14 @@ contrib/compose/rtl_tcp/
 contrib/compose/sentinel/
   docker-compose.yml
   rtl_tcp_sentinel.conf
+
+contrib/compose/rtl_tcp-websdr/
+  docker-compose.yml
+  rtl_tcp.conf
+  websdr/
+    entrypoint.sh
+    README.txt
+    (copy websdr-dist11/ and pub/ from your WebSDR distribution here)
 ```
 
 You only edit the `.conf` file for your station. The `docker-compose.yml` file
@@ -252,18 +261,141 @@ The child IQ ports are also published:
 - `1234`/`1235` — dongle 0 control+IQ / read-only IQ
 - `1244`/`1245` — dongle 1 control+IQ / read-only IQ
 
-### Optional: WebSDR
+### Optional: WebSDR with the sentinel
 
 The sentinel folder's Compose file has a commented-out WebSDR service block.
-Uncomment it, set your WebSDR image and config path, and configure WebSDR to use
-the children over the Compose network:
+It uses the **same** `ghcr.io/gbozo/rtl-sdr:latest` image as the sentinel; put
+your WebSDR files in `./websdr/` (see the next section). Uncomment it and point
+WebSDR's rtl_tcp sources at the children over the Compose network:
 
 - dongle 0: `rtl-tcp-sentinel:1234` (or read-only `1235`)
 - dongle 1: `rtl-tcp-sentinel:1244` (or read-only `1245`)
 
-WebSDR is a separate program; only the connection hints are included here.
+## 5. Single dongle + PA3FWM WebSDR in the same image
 
-## 5. Day-to-day commands
+The PA3FWM WebSDR ships its own prebuilt `websdr64` binary, so on an old radio
+PC you do not need to install WebSDR libraries or compile anything on the host.
+Our `ghcr.io/gbozo/rtl-sdr:latest` runtime image already contains the runtime
+libraries `websdr64` needs (and the bundled legacy crypto/PNG copies), so the
+same image can run both `rtl_tcp` and WebSDR. This is a working pattern used on
+an old machine:
+
+1. Copy the ready folder to your machine (or use the repository copy):
+
+   ```bash
+   cd rtl-sdr/contrib/compose/rtl_tcp-websdr
+   ```
+
+2. Put your PA3FWM WebSDR distribution into `./websdr/`:
+
+   ```text
+   websdr/
+     entrypoint.sh
+     websdr-dist11/
+       websdr64
+       websdr.cfg
+       cty.dat
+       pub2/
+       ...
+     pub/
+   ```
+
+   The included `websdr/entrypoint.sh` is:
+
+   ```bash
+   #!/bin/bash
+   cd /opt/websdr/websdr-dist11/
+   sleep 3
+   exec ./websdr64
+   ```
+
+   Adjust it if your WebSDR folder/binary path differs. You can delete an old
+   `core` dump file in `websdr-dist11/` if one is lying around.
+
+3. Edit `rtl_tcp.conf` for your dongle. The example folder is based on a
+   working setup with `device = 3`, `frequency = 126289000`,
+   `sample_rate = 1536000`, digital AGC enabled, and so on — change these to
+   your station. The Compose file publishes `rtl_tcp` on `127.0.0.1` only
+   (`1234`, `5904→1235`, `8090`), while WebSDR's port `60023` is exposed:
+
+   ```yaml
+   services:
+     websdr:
+       image: ghcr.io/gbozo/rtl-sdr:latest
+       container_name: websdr-paw3fm
+       restart: always
+       depends_on:
+         - rtl-tcp
+       ports:
+         - "60023:60023/tcp"
+       entrypoint: ["/opt/websdr/entrypoint.sh"]
+       volumes:
+         - ./websdr:/opt/websdr
+       logging:
+         driver: "json-file"
+         options:
+           max-file: "5"
+           max-size: "10m"
+
+     rtl-tcp:
+       image: ghcr.io/gbozo/rtl-sdr:latest
+       container_name: rtl-tcp
+       restart: always
+       devices:
+         - /dev/bus/usb:/dev/bus/usb
+       volumes:
+         - ./rtl_tcp.conf:/etc/rtl_tcp.conf:ro
+       ports:
+         - "127.0.0.1:1234:1234/tcp"
+         - "127.0.0.1:5904:1235/tcp"
+         - "127.0.0.1:8090:8090/tcp"
+       command: ["rtl_tcp", "-C", "/etc/rtl_tcp.conf"]
+       healthcheck:
+         test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+         interval: 30s
+         timeout: 5s
+         retries: 3
+         start_period: 15s
+   ```
+
+4. In WebSDR's own configuration, point its rtl_tcp source(s) at the Compose
+   service name and port:
+
+   ```text
+   rtl-tcp:1234       control + IQ (rtl_tcp container)
+   rtl-tcp:1235       read-only IQ inside the Compose network
+   ```
+
+   Do **not** use `127.0.0.1:1234` inside the WebSDR container unless you run
+   the service with `network_mode: host`; in normal Compose networking
+   `127.0.0.1` is the WebSDR container itself. The host mapping
+   `127.0.0.1:5904:1235` is only for programs on the host (for example a local
+   display client).
+
+5. Start it:
+
+   ```bash
+   docker compose up -d
+   docker compose ps
+   docker compose logs -f
+   ```
+
+   Open `http://<radio-pc-ip>:60023/` for WebSDR and
+   `http://127.0.0.1:8090/` (or via SSH tunnel) for `rtl_tcp` web control.
+
+Notes:
+
+- `privileged: true` is **not** required in the included Compose file. Prefer
+  raising the host USBFS limit (`echo 0 | sudo tee
+  /sys/module/usbcore/parameters/usbfs_memory_mb`); uncomment `privileged: true`
+  only if your old host needs it for USB access.
+- WebSDR and `rtl_tcp` share one dongle; WebSDR sends tune commands to
+  `rtl-tcp:1234`, so the frequency in `rtl_tcp.conf` may be changed by WebSDR
+  while running. Use the `rtl_tcp` web page/API for diagnostics and health.
+- `rtl_tcp`'s health endpoint still reflects the dongle: if the dongle is
+  unplugged, `/health` becomes `503` and the container becomes `unhealthy`.
+
+## 6. Day-to-day commands
 
 Run these inside the folder that contains your `docker-compose.yml`:
 
@@ -301,7 +433,7 @@ If you change the web port in the config or component, update the `ports:`
 mapping in `docker-compose.yml` too and use the new host port in the curl/browser
 URL.
 
-## 6. Healthcheck notes
+## 7. Healthcheck notes
 
 Both example Compose files use:
 
@@ -331,7 +463,7 @@ healthcheck:
   `healthcheck:` block and check `/health` from the host with curl/cron or make
   dependent containers wait in a shell loop.
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 **`docker compose ps` says `unhealthy` / `/health` is 503**
 
@@ -371,8 +503,11 @@ healthcheck:
 **Old Ubuntu/Debian host**
 
 - Keep the host kernel and USB permissions as they are; run Docker and these
-  containers instead of installing new `rtl_tcp` binaries on the host. The
-  container has its own newer userland libraries.
+  containers instead of installing new `rtl_tcp` binaries (or WebSDR
+  libraries) on the host. The container has its own newer userland libraries
+  and already includes the libraries needed by the PA3FWM WebSDR binary.
+- This project has been run on an Ubuntu 16 host with Docker using the same
+  container image for `rtl_tcp` and WebSDR.
 - If the host is 32-bit or has a very old kernel without Docker support, use a
   small 64-bit machine (Raspberry Pi/old PC) with Docker instead.
 
